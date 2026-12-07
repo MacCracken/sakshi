@@ -9,10 +9,14 @@
 #   _sk_clock_init()       → i64    invariant-TSC check + freq calibration + anchor
 #   _sk_ticks_to_ns(ticks) → i64    counter reading → ns on the reference clock's timeline
 #   _sk_now_ns()           → i64    drop-in replacement for the syscall version (step 4)
+# Public: sakshi_clock_init() runs the setup now and names the clock in force;
+# sakshi_clock_recalibrate() measures the counter again.
 #
-# Calibration policy: invariant-TSC required on x86_64. Non-invariant hosts
-# panic at init — sakshi targets sovereign systems on real hardware, no soft
-# fallback to clock_gettime.
+# Calibration policy: the counter is used only where it can be trusted. An x86
+# host without an invariant TSC (CPUID 0x80000007 EDX bit 8 clear: QEMU TCG CPU
+# models, KVM guests without +invtsc) reads the reference clock on every event,
+# exactly as a host whose calibration failed does. Until 2.6.0 that host exited
+# with status 1 from inside its first log call (see _sk_clock_init).
 #
 # Inline asm follows the local-store pattern (writes only to [rbp-N] / [x29-N])
 # to stay clear of the cyrius include-boundary store bug.
@@ -117,13 +121,6 @@ fn _sk_cpuid_invariant_tsc(): i64 {
     }
     #endif
     return result;
-}
-
-# Write to fd 2 and exit. Used for the invariant-TSC-absent panic.
-fn _sk_clock_panic(msg, len): i64 {
-    syscall(_SK_SYS_WRITE, 2, msg, len);
-    syscall(_SK_SYS_EXIT, 1);
-    return 0;
 }
 
 # QueryPerformanceFrequency, read once by the Windows branch below: 0 = unread,
@@ -312,9 +309,10 @@ fn _sk_clock_freq_hz(dt, dn): i64 {
     return 0;
 }
 
-# One-shot init: panic if invariant TSC is absent, then calibrate freq with
+# One-shot init: on x86, check for an invariant TSC, then calibrate freq with
 # a 10 ms nanosleep window. Stores _sk_tsc_freq_hz, then installs _sk_tsc_scale
-# and the anchor pair together through _sk_clock_install.
+# and the anchor pair together through _sk_clock_install. With no invariant TSC
+# nothing is installed and _sk_now_ns reads the reference clock.
 # Idempotent — early-returns if already initialized.
 fn _sk_clock_init(): i64 {
     if (_sk_clock_init_done != 0) { return 0; }
@@ -342,9 +340,19 @@ fn _sk_clock_init(): i64 {
     var anchor_ns = 0;
 
     #ifdef CYRIUS_ARCH_X86
-    if (_sk_cpuid_invariant_tsc() == 0) {
-        _sk_clock_panic("sakshi: clock_init: invariant TSC absent (CPUID 0x80000007 EDX bit 8 = 0)\n", 75);
-    }
+    # No invariant TSC: the counter's rate can change with the core's frequency
+    # or stop in deep C-states, so no calibration would hold. Install nothing.
+    # _sk_tsc_scale stays as it is (0 on a first init), and _sk_now_ns reads the
+    # reference clock on every event, as it does when calibration fails (2.5.0).
+    # Coarser and a syscall per event, but the call returns.
+    #
+    # Until 2.6.0 this wrote a panic line to fd 2 and called exit(1). init runs
+    # lazily inside the first event, so the first sakshi_error / _info / span on
+    # such a host ended the caller, and with threads, since exit(2) is not
+    # exit_group(2), only the logging thread. QEMU TCG CPU models and KVM guests
+    # without +invtsc clear the bit. Reported by vani 1.3.1, which called sakshi
+    # privates to dodge it. Issue 2026-12-06-first-event-exits-without-invariant-tsc.
+    if (_sk_cpuid_invariant_tsc() == 0) { return 0; }
 
     # nanosleep(10 ms). timespec is { tv_sec, tv_nsec } — two i64 = 16 bytes.
     # var[N] is byte-sized in cyrius, so this must be [16], not [2]: a [2]
@@ -491,6 +499,41 @@ fn _sk_now_ns(): i64 {
     #endif
 }
 
+# Which clock sakshi's timestamps come from: sakshi_clock_init's answer (2.6.0).
+enum SkClockSource {
+    # The calibrated cycle counter (rdtsc / cntvct_el0), anchored to the
+    # reference clock. No syscall per event.
+    SK_CLOCK_COUNTER   = 0;
+    # The platform's monotonic clock, read with a syscall on every event. By
+    # design on AGNOS (the kernel clock) and cx (the host's); on x86 when the TSC
+    # is not invariant or calibration failed. Same timeline, coarser and slower.
+    SK_CLOCK_REFERENCE = 1;
+}
+
+# Set the clock up now, not inside the first event, and say which clock is in
+# force: SK_CLOCK_COUNTER (0) or SK_CLOCK_REFERENCE (1).
+#
+# The setup is otherwise lazy, run by the first event a program logs. On x86
+# that is a 10 ms calibration window, retried up to 8 times (10-80 ms), paid
+# wherever the first event lands: an audio thread's XRUN report, a request's
+# first error. Call this at startup to pay it there instead, and to report a
+# host that has no usable counter (SK_CLOCK_REFERENCE).
+#
+# Idempotent: the setup runs once and later calls only answer. It never
+# recalibrates; sakshi_clock_recalibrate does. Single-threaded, as the setup is.
+# Issue 2026-12-06-first-event-exits-without-invariant-tsc: vani 1.3.1 called
+# the privates _sk_cpuid_invariant_tsc and _sk_clock_init to get both.
+fn sakshi_clock_init(): i64 {
+    #ifdef CYRIUS_TARGET_AGNOS
+    return SK_CLOCK_REFERENCE;
+    #endif
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (_sk_clock_init_done == 0) { _sk_clock_init(); }
+    if (_sk_tsc_scale == 0) { return SK_CLOCK_REFERENCE; }
+    return SK_CLOCK_COUNTER;
+    #endif
+}
+
 # Re-run the calibration loop and refresh _sk_tsc_freq_hz / _sk_tsc_scale.
 # Useful for long-running consumers (uptime > ~1 hour) where the TSC's true
 # rate has drifted relative to the kernel's MONOTONIC_RAW. Returns the new freq
@@ -519,8 +562,9 @@ fn _sk_now_ns(): i64 {
 # Single-threaded only — sakshi makes no concurrency guarantees, so callers
 # must ensure no other thread is in _sk_now_ns / span / trace during the call.
 # Recommended cadence for ppm-level accuracy: hourly from a low-priority
-# context. x86_64: panics if invariant TSC has somehow disappeared (won't on
-# real hardware). aarch64: reads CNTFRQ_EL0 (architectural; cannot drift).
+# context. x86_64 without an invariant TSC: measures nothing and returns 0, and
+# the reference clock stays in force (2.6.0; this exited before). aarch64:
+# reads CNTFRQ_EL0 (architectural; cannot drift).
 fn sakshi_clock_recalibrate(): i64 {
     _sk_tsc_freq_hz = 0;
     # Clear the attempted-flag too, or _sk_clock_init early-returns and this

@@ -199,6 +199,8 @@ fn sakshi_ring_clear(): i64 {
 # Decode one binary event from buf into a text line in dst.
 # Returns total bytes consumed from buf (header + msg), or 0 if not enough data.
 # Writes text "[timestamp] [LEVEL] msg\n" into dst, returns text len via out_text_len ptr.
+# A line longer than dst_cap is cut to exactly dst_cap bytes ending in "...\n"
+# (2.6.0; until then it lost its newline — see _sk_fmt_end in format.cyr).
 fn sakshi_ring_decode_event(buf, buf_len, dst, dst_cap, out_text_len): i64 {
     if (buf_len < _SK_BIN_HDR_SIZE) {
         store64(out_text_len, 0);
@@ -256,7 +258,7 @@ fn sakshi_ring_decode_event(buf, buf_len, dst, dst_cap, out_text_len): i64 {
     if (pos < dst_cap) { store8(dst + pos, 93); pos = pos + 1; }
     if (pos < dst_cap) { store8(dst + pos, 32); pos = pos + 1; }
     pos = _sk_buf_write_string(dst, pos, dst_cap, buf + _SK_BIN_HDR_SIZE, msg_len);
-    if (pos < dst_cap) { store8(dst + pos, 10); pos = pos + 1; }
+    pos = _sk_fmt_end(dst, pos, dst_cap);
 
     store64(out_text_len, pos);
     return event_size;
@@ -650,6 +652,229 @@ fn sakshi_clear_emit_hook(): i64 {
 }
 
 # ================================================================
+# Chrome trace sink — Trace Event JSON (chrome://tracing, Perfetto) (2.6.0)
+# ================================================================
+# Issue 2026-11-11-no-chrome-trace-export: pravash's port of Rust's
+# `init_profiling` (tracing-chrome). While a trace is open, every span enter and
+# exit is ALSO written to it as a Trace Event `B` / `E` record, and every log
+# event that passes the level as an instant (`i`), on top of whatever output
+# target is selected: the trace sits beside the log, as a tracing-chrome layer
+# sits beside a fmt layer, and selecting it costs no log line. The file is one
+# JSON array:
+#
+#   [
+#   {"name":"solver_step","ph":"B","ts":399284556.701,"pid":4242,"tid":4242},
+#   {"name":"converged","cat":"INFO","ph":"i","s":"t","ts":399284556.912,"pid":4242,"tid":4242},
+#   {"name":"residual","cat":"WARN","ph":"i","s":"t","ts":399284556.950,"pid":4242,"tid":4242,"args":{"iter":"42"}},
+#   {"name":"solver_step","ph":"E","ts":399284557.030,"pid":4242,"tid":4242}
+#   ]
+#
+# - "ts" is microseconds to the nanosecond on sakshi's clock, the reference
+#   clock's timeline (MONOTONIC_RAW on Linux), so two processes' traces line up.
+#   Viewers show it relative to the first record.
+# - "pid" / "tid" are getpid / gettid on Linux (x86_64, aarch64), so a log event
+#   from another thread lands on its own track. Every other target writes 1 / 1;
+#   sakshi's span stack is single-threaded by contract, so that is one track.
+# - sakshi_log_kv's pair is the instant's "args".
+# - Names are JSON-escaped (", \, control bytes). Bytes >= 0x80 pass through, so
+#   names should be UTF-8. A name over 400 bytes once escaped (an args key over
+#   64, a value over 200) is cut and ends in "...", never inside a UTF-8 sequence.
+# - One write per record, to a file opened O_APPEND, so records never tear. A
+#   trace that is never closed still loads: the format lets the "]" be missing.
+# - Not carried: span fields and a span's target. sakshi's spans have neither.
+var _sk_chrome_fd: i64 = 0 - 1;
+var _sk_chrome_pid: i64 = 1;
+# &_sk_chrome_write while a trace is open, else 0. The emit paths call the
+# writer through this pointer, never by name, so the only reference to it is the
+# `&` in sakshi_output_chrome_trace. ⚠ cyrius 6.7.18's DCE still keeps it: it
+# counts every address-taken fn as reachable, even one whose `&` sits in a dead
+# fn. Measured on the x86_64 smoke under CYRIUS_DCE=1: 42,112 B, and 38,016 B
+# with that `&` removed, so a program that never traces carries 4,096 B of JSON
+# writer. Once DCE roots only the `&`s in live fns, this shape drops it.
+var _sk_chrome_writer: i64 = 0;
+# Records written to the open trace (atomic): the first goes without a ",".
+var _sk_chrome_records: i64 = 0;
+
+# Start a Trace Event JSON trace at path, replacing any file there. From now on
+# every span and every log event that passes the level is also written to it;
+# the output target does not change. Any trace already open is closed first
+# (with its "]"). Returns the fd, or a negative errno when path cannot be opened,
+# and then no trace is open. Close it with sakshi_output_chrome_trace_close.
+# path must be a trusted, hardcoded or config-derived value, as for
+# sakshi_output_file.
+fn sakshi_output_chrome_trace(path): i64 {
+    sakshi_output_chrome_trace_close();
+    # O_WRONLY | O_CREAT | O_TRUNC | O_APPEND. Per target, as sakshi_output_file:
+    #   Linux / Windows: 1 | 64    | 512   | 1024 = 1601  (PE: CREATE_ALWAYS)
+    #   Darwin (macOS):  1 | 0x200 | 0x400 | 0x8  = 1545
+    #ifdef CYRIUS_TARGET_MACOS
+    var fd = _sk_open(path, 1545, 0x1A4);
+    #endif
+    #ifndef CYRIUS_TARGET_MACOS
+    var fd = _sk_open(path, 1601, 0x1A4);
+    #endif
+    if (fd < 0) { return fd; }
+    #ifdef CYRIUS_TARGET_LINUX
+    _sk_chrome_pid = syscall(_SK_SYS_GETPID);
+    #endif
+    atomic_store(&_sk_chrome_records, 0);
+    syscall(_SK_SYS_WRITE, fd, "[\n", 2);
+    _sk_chrome_fd = fd;
+    _sk_chrome_writer = &_sk_chrome_write;
+    return fd;
+}
+
+# Finish the open chrome trace: write its closing "]" and close the file.
+# Returns 0, also when no trace was open.
+fn sakshi_output_chrome_trace_close(): i64 {
+    if (_sk_chrome_fd < 0) { return 0; }
+    var fd = _sk_chrome_fd;
+    _sk_chrome_writer = 0;
+    _sk_chrome_fd = 0 - 1;
+    syscall(_SK_SYS_WRITE, fd, "\n]\n", 3);
+    syscall(_SK_SYS_CLOSE, fd);
+    return 0;
+}
+
+# Internal: bytes byte c takes inside a JSON string.
+fn _sk_json_esc_len(c): i64 {
+    if (c == 34 || c == 92) { return 2; }           # \" \\
+    if (c == 10 || c == 13 || c == 9) { return 2; } # \n \r \t
+    if (c < 32) { return 6; }                       # \u00XX
+    return 1;
+}
+
+# Internal: write byte c into buf at pos as JSON string content. Returns new pos.
+fn _sk_json_put(buf, pos, c): i64 {
+    var e = 0;
+    if (c == 34) { e = 34; }
+    if (c == 92) { e = 92; }
+    if (c == 10) { e = 110; }
+    if (c == 13) { e = 114; }
+    if (c == 9) { e = 116; }
+    if (e != 0) {
+        store8(buf + pos, 92);
+        store8(buf + pos + 1, e);
+        return pos + 2;
+    }
+    if (c < 32) {
+        _sk_memcpy(buf + pos, "\\u00", 4);
+        store8(buf + pos + 4, 48 + (c >> 4));
+        var lo = c & 15;
+        if (lo < 10) { store8(buf + pos + 5, 48 + lo); }
+        if (lo >= 10) { store8(buf + pos + 5, 87 + lo); }   # 'a' + lo - 10
+        return pos + 6;
+    }
+    store8(buf + pos, c);
+    return pos + 1;
+}
+
+# Internal: write s (slen bytes) into buf at pos as JSON string content, in at
+# most `budget` bytes. When it does not fit, it is cut and ends in "...", and a
+# multi-byte UTF-8 sequence is dropped whole rather than split. Returns new pos.
+fn _sk_json_string(buf, pos, s, slen, budget): i64 {
+    if (s == 0 || slen <= 0) { return pos; }
+    var need = 0;
+    var i = 0;
+    while (i < slen && need <= budget) {
+        need = need + _sk_json_esc_len(load8(s + i));
+        i = i + 1;
+    }
+    var limit = budget;
+    if (need > budget) { limit = budget - 3; }
+    var used = 0;
+    i = 0;
+    while (i < slen) {
+        var c = load8(s + i);
+        var n = _sk_json_esc_len(c);
+        if (used + n > limit) { break; }
+        pos = _sk_json_put(buf, pos, c);
+        used = used + n;
+        i = i + 1;
+    }
+    if (i < slen) {
+        # Cut. When s[i] continues a UTF-8 sequence, the bytes of it already
+        # written (each copied as one byte) go too, lead byte included.
+        if ((load8(s + i) & 0xC0) == 0x80) {
+            while (i > 0 && (load8(s + i - 1) & 0xC0) == 0x80) { i = i - 1; pos = pos - 1; }
+            if (i > 0 && load8(s + i - 1) >= 0xC0) { i = i - 1; pos = pos - 1; }
+        }
+        _sk_memcpy(buf + pos, "...", 3);
+        pos = pos + 3;
+    }
+    return pos;
+}
+
+# Internal: write one Trace Event record for an event to the open trace. Called
+# through _sk_chrome_writer (fncall5). level 0-5 is a log event (an instant,
+# "cat" = its level), SK_SPAN_ENTER a "B", SK_SPAN_EXIT an "E". kv, when not 0,
+# points at {key, key_len, val, val_len} (4 x i64; sakshi_log_kv) and adds
+# "args":{key:val}. Sizes: the fixed parts take at most 139 bytes and the
+# strings at most 400 + 64 + 200, inside the 1024-byte record (803 at most).
+fn _sk_chrome_write(ts, level, name, name_len, kv): i64 {
+    var fd = _sk_chrome_fd;
+    if (fd < 0) { return 0; }
+    var rec[1024];
+    var pos = 0;
+    if (atomic_fetch_add(&_sk_chrome_records, 1) > 0) {
+        _sk_memcpy(&rec, ",\n", 2);
+        pos = 2;
+    }
+    _sk_memcpy(&rec + pos, "{\"name\":\"", 9);
+    pos = _sk_json_string(&rec, pos + 9, name, name_len, 400);
+    if (level == SK_SPAN_ENTER) {
+        _sk_memcpy(&rec + pos, "\",\"ph\":\"B\"", 10);
+        pos = pos + 10;
+    }
+    if (level == SK_SPAN_EXIT) {
+        _sk_memcpy(&rec + pos, "\",\"ph\":\"E\"", 10);
+        pos = pos + 10;
+    }
+    if (level != SK_SPAN_ENTER && level != SK_SPAN_EXIT) {
+        var lstr: i64 = 0;
+        var llen: i64 = 0;
+        _sk_level_str(level, &lstr, &llen);
+        _sk_memcpy(&rec + pos, "\",\"cat\":\"", 9);
+        pos = _sk_buf_write_string(&rec, pos + 9, 1024, lstr, llen);
+        _sk_memcpy(&rec + pos, "\",\"ph\":\"i\",\"s\":\"t\"", 18);
+        pos = pos + 18;
+    }
+    # "ts": microseconds, three decimals.
+    var t = ts;
+    if (t < 0) { t = 0; }
+    _sk_memcpy(&rec + pos, ",\"ts\":", 6);
+    pos = _sk_buf_write_number(&rec, pos + 6, 1024, t / 1000);
+    var frac = t % 1000;
+    store8(&rec + pos, 46);
+    store8(&rec + pos + 1, 48 + frac / 100);
+    store8(&rec + pos + 2, 48 + (frac / 10) % 10);
+    store8(&rec + pos + 3, 48 + frac % 10);
+    pos = pos + 4;
+    #ifdef CYRIUS_TARGET_LINUX
+    var tid = syscall(_SK_SYS_GETTID);
+    #endif
+    #ifndef CYRIUS_TARGET_LINUX
+    var tid = 1;
+    #endif
+    _sk_memcpy(&rec + pos, ",\"pid\":", 7);
+    pos = _sk_buf_write_number(&rec, pos + 7, 1024, _sk_chrome_pid);
+    _sk_memcpy(&rec + pos, ",\"tid\":", 7);
+    pos = _sk_buf_write_number(&rec, pos + 7, 1024, tid);
+    if (kv != 0) {
+        _sk_memcpy(&rec + pos, ",\"args\":{\"", 10);
+        pos = _sk_json_string(&rec, pos + 10, load64(kv), load64(kv + 8), 64);
+        _sk_memcpy(&rec + pos, "\":\"", 3);
+        pos = _sk_json_string(&rec, pos + 3, load64(kv + 16), load64(kv + 24), 200);
+        _sk_memcpy(&rec + pos, "\"}", 2);
+        pos = pos + 2;
+    }
+    store8(&rec + pos, 125);    # }
+    pos = pos + 1;
+    syscall(_SK_SYS_WRITE, fd, &rec, pos);
+    return 0;
+}
+
+# ================================================================
 # Unified write dispatchers
 # ================================================================
 
@@ -678,9 +903,17 @@ fn _sk_level_str(level, out_str, out_len): i64 {
 }
 
 # Event write — used by trace.cyr for ring buffer and UDP (binary),
-# falls back to text formatting for stderr/file. Computes ts once.
+# falls back to text formatting for stderr/file. Computes ts once, and also
+# writes the event to an open chrome trace (2.6.0).
 fn _sk_emit(level, category, msg, msg_len): i64 {
     var ts = _sk_now_ns();
+    if (_sk_chrome_writer != 0) { fncall5(_sk_chrome_writer, ts, level, msg, msg_len, 0); }
+    return _sk_emit_ts(ts, level, category, msg, msg_len);
+}
+
+# Event write to the output target at a timestamp the caller read. sakshi_log_kv
+# calls it directly, having written its own chrome trace record (with "args").
+fn _sk_emit_ts(ts, level, category, msg, msg_len): i64 {
     if (_sk_output_target == SK_OUT_HOOK) {
         if (_sk_emit_hook != 0) {
             fncall6(_sk_emit_hook, ts, level, category, msg, msg_len, 0);
@@ -706,9 +939,11 @@ fn _sk_emit(level, category, msg, msg_len): i64 {
     return 0;
 }
 
-# Span emit — binary for buffer/UDP, text for stderr/file.
+# Span emit — binary for buffer/UDP, text for stderr/file, and a B / E record to
+# an open chrome trace (2.6.0).
 # ts: caller-supplied (span_enter/span_exit already read the clock).
 fn _sk_emit_span(ts, action_level, action_str, action_len, name, name_len, elapsed_ns): i64 {
+    if (_sk_chrome_writer != 0) { fncall5(_sk_chrome_writer, ts, action_level, name, name_len, 0); }
     if (_sk_output_target == SK_OUT_HOOK) {
         if (_sk_emit_hook != 0) {
             fncall6(_sk_emit_hook, ts, action_level, 0, name, name_len, elapsed_ns);

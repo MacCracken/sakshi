@@ -5,6 +5,172 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-07
+
+Minor release: the cyrius 6.7.18 pin, and the four issues sakshi 2.5.10's consumers filed. Two of them are fixes: a
+log call could end the program, and a long line ran into the next record. Two are additions: level-gated spans and a
+chrome://tracing export. Five public functions and two public constants are added, and none is removed or changes its
+signature. One output changes: a text line longer than its buffer now ends in `...` and a newline.
+
+### Security
+
+See [`docs/audit/2026-12-07-audit.md`](docs/audit/2026-12-07-audit.md), the pre-release pass over everything 2.6.0
+changes.
+
+- **SK-2026-12-01 (MEDIUM), fixed:** a log call could end the program. See the first Fixed entry.
+- **SK-2026-12-02 (LOW), fixed:** a line that filled its buffer merged with the next record. See the second Fixed entry.
+- Documented, not changed: the text targets write newlines inside a message raw, so a message can forge a line
+  (CWE-117; pre-existing, now on the roadmap); the trace path is opened with `O_TRUNC` (trusted, as the file target's
+  is); a failed trace write drops its record unreported (as the file target does).
+
+### Fixed — the first event on an x86 host without an invariant TSC exited the program (issue 2026-12-06-first-event-exits-without-invariant-tsc)
+
+- **The bug.** sakshi sets its clock up lazily, inside the first event a program logs. On x86 that setup read CPUID
+  0x80000007 EDX bit 8, and when the bit was clear it wrote `sakshi: clock_init: invariant TSC absent` to fd 2 and
+  called `exit(1)`. So on QEMU TCG CPU models and KVM guests without `+invtsc`, the first `sakshi_error`, `_info` or
+  span ended the caller. With threads, since it was `exit` and not `exit_group`, only the logging thread ended.
+  Reported by vani 1.3.1, which called sakshi privates (`_sk_cpuid_invariant_tsc`, `_sk_clock_init`) to avoid it.
+- **The fix.** Such a host installs no counter calibration and reads the reference clock on every event, the fallback
+  a failed calibration has used since 2.5.0. Timestamps there are coarser and cost a syscall, and the call returns.
+  `sakshi_clock_recalibrate` returns 0 there and changes nothing. `_sk_clock_panic` and `_SK_SYS_EXIT` are removed (both
+  private): sakshi now issues no exit syscall anywhere.
+- **Verified** under `qemu-x86_64 -cpu qemu64`: the issue's repro printed the panic line and exited 1 on 2.5.10; it now
+  prints `after` and exits 0.
+
+### Fixed — a line that filled its buffer lost its newline (issue 2026-11-09-log-line-loses-newline-at-256-bytes)
+
+- **The bug.** The text formatters wrote the newline under the same `pos < cap` guard as the content. A message that
+  filled the 256-byte buffer took the newline's byte, so the line was written without one and the next record ran onto
+  it: two records became one line for `grep`, journald and every log shipper. With `[timestamp] [INFO] ` at about 26
+  bytes, any message over about 230 bytes did it. Reported by hoosh 2.11.1, whose model-load line (an operator-chosen
+  path) swallowed the reload confirmation after it.
+- **The fix.** `_sk_fmt_end` (`src/format.cyr`) ends every text line. Content that leaves room gets its newline as
+  before, so a line that fits is byte-identical to 2.5.10's. Content that reaches the end of the buffer is cut to
+  exactly `cap` bytes ending in `...\n`, so the cut is marked and the next record starts its own line. All three sites
+  use it: `_sk_fmt_line`, `_sk_fmt_span` (with and without the elapsed suffix) and `sakshi_ring_decode_event` (whose
+  `dst_cap` is the caller's). The buffer stays 256 bytes.
+- The issue's repro printed its four records as two lines; it now prints four.
+
+### Added — level-gated spans: `sakshi_span_enter_at(level, name, name_len)`, `sakshi_span_exit_at(level)` (issue 2026-11-11-span-enter-has-no-level-check)
+
+- The shape of Rust's `#[tracing::instrument(level = "debug")]`. A span whose level passes `sakshi_set_level` is
+  pushed and emitted exactly as by `sakshi_span_enter`. One whose level is filtered out returns before the clock is
+  read, at the cost of a compare and a counter. A level compiled out by `#define SAKSHI_LEVEL` or `-D
+  SAKSHI_DISABLE_<LEVEL>` returns at once. `sakshi_span_enter` / `_exit` keep their meaning: always on.
+- **The stack stays balanced if the level changes while a span is open.** Each skipped enter is counted against the
+  current stack depth (`_sk_span_skipped`, 17 x 8 bytes), and `sakshi_span_exit_at` consumes that count before it pops
+  anything, rather than testing the level again. Re-testing would pop the parent of a span skipped at INFO and exited
+  at DEBUG, and would leak the slot of one pushed at DEBUG and exited at INFO. Popping a span clears the counts above
+  it, so a skip left open by misuse cannot outlive its parent.
+- **A full stack is recorded too.** A refused `sakshi_span_enter` leaves its exit to pop the span below it. A refused
+  `_at` span is counted like a filtered one, so its exit pops nothing. It returns the same drop count.
+- `trace.cyr` gains two private consts for this, `_SK_LEVEL_CEIL` (`SAKSHI_LEVEL` folded to a const; a `#define`'s
+  value reaches `#if` but not an expression) and `_SK_LEVEL_OFF` (the `SAKSHI_DISABLE_<LEVEL>` flags as a bit mask).
+- **Measured** (x86_64, cyrius 6.7.18, median of 5 interleaved runs): a filtered-out `_at` pair costs **13 ns**. A
+  level-less pair into the ring buffer, what the ushma and rasayan ports measured at 192-204 ns on their hosts, costs
+  122 ns on this one. A filtered-out `sakshi_debug` is 7 ns.
+
+### Added — `sakshi_clock_init()`, `SK_CLOCK_COUNTER`, `SK_CLOCK_REFERENCE`
+
+- Runs the clock setup now, once, rather than inside the first event, and answers which clock is in force:
+  `SK_CLOCK_COUNTER` (0, the calibrated cycle counter) or `SK_CLOCK_REFERENCE` (1, the platform's monotonic clock read
+  on every event). On x86 the setup is a 10 ms calibration window, retried up to 8 times (10-80 ms), which otherwise
+  lands wherever the first event does. Later calls only answer, so it is also the query for "is this host degraded".
+  It never recalibrates. AGNOS and cx answer `SK_CLOCK_REFERENCE`, by design. From the same issue: vani can drop its
+  private calls for it.
+
+### Added — chrome://tracing export: `sakshi_output_chrome_trace(path)`, `sakshi_output_chrome_trace_close()` (issue 2026-11-11-no-chrome-trace-export)
+
+- Writes Trace Event JSON that chrome://tracing, Perfetto and `inferno` open. Asked for by pravash's port of Rust's
+  `init_profiling` (tracing-chrome).
+- **A sink beside the output target, not a target.** While a trace is open, every span is also written to it, and
+  every log event that passes the level; the selected target keeps receiving everything it did. So a program can keep
+  its log on stderr and profile into a file, as a tracing-chrome layer sits beside a fmt layer.
+- Spans are `B` / `E` records, so a trace cut short still shows the open spans. Log events are instants
+  (`"ph":"i","s":"t"`) with their level as `"cat"`, and `sakshi_log_kv`'s pair is the instant's `"args"`.
+- `"ts"` is microseconds to the nanosecond, on sakshi's clock: the reference clock's timeline, so two processes'
+  traces line up. `"pid"` / `"tid"` are getpid / gettid on Linux (x86_64 39 / 186, aarch64 172 / 178), and 1 / 1 on
+  every other target.
+- Names are JSON-escaped. A name over 400 bytes (an args key over 64, a value over 200) is cut and ends in `...`, and
+  never inside a UTF-8 sequence. Each record is one `write` to a file opened `O_WRONLY | O_CREAT | O_TRUNC | O_APPEND`,
+  so records never tear. Reopening closes the open trace first, with its `]`. A trace that is never closed still loads:
+  the format lets the `]` be missing.
+- Not carried: span fields and a span's target, which pravash's stand-in also wanted. sakshi's spans have neither; it
+  is now a roadmap arc gated on a consumer.
+
+### Changed — cyrius pin 6.7.9 → 6.7.18; `lib/` re-resolved
+
+- `[package].cyrius` is `6.7.18`. `cyrius.lock` is regenerated from a fresh `rm -rf lib && cyrius deps`: still 20 rows,
+  13 of them changed (`alloc`, `alloc_cx`, `alloc_windows`, `fmt`, `fnptr`, `vec`, `syscalls` and its six per-target
+  files). A second fresh resolve writes the same lock, `cyrius deps --verify` passes, and every `lib/` file is
+  byte-identical to the 6.7.18 install's. `cyrius distlib` writes the same two leaves (`fnptr`, `atomic`).
+- cyrius 6.7.18 vendors 2.5.10's `dist/sakshi.cyr` byte for byte as `lib/sakshi.cyr`.
+- **The pin alone** (2.5.10's sources built by both toolchains, `CYRIUS_DCE=1` smoke): x86_64 37,760 → 37,776 B,
+  aarch64 144,072 → 144,096 B, PE 131,584 → 135,680 B, AGNOS 33,888 → 34,016 B. Bench, same source, one 6.7.9 run
+  against the median of five on 6.7.18 (not interleaved, so approximate): `timestamp` 22 → 23 ns, `trace_info` 618 →
+  645 ns, `span_cycle` 1.199 → 1.235 us, `ring_write` 69 → 71 ns, `aring_write` 73 → 75 ns, `log_kv_ring_wide` 284 →
+  289 ns; the rest within 1 ns.
+
+### Size and speed of the 2.6.0 code
+
+On cyrius 6.7.18 throughout, so this is the code's effect alone. Smoke, `CYRIUS_DCE=1`:
+
+| Target | 2.5.10 | 2.6.0 |
+|---|---|---|
+| x86_64 | 37,776 B | 42,112 B |
+| aarch64 | 144,096 B | 144,400 B |
+| PE | 135,680 B | 143,360 B |
+| AGNOS | 34,016 B | 42,520 B |
+
+⚠ Most of the x86_64 growth is the chrome trace's JSON writer (4,096 B), which a program that never opens a trace
+still carries. The emit paths call it only through a pointer that `sakshi_output_chrome_trace` sets, but cyrius
+6.7.18's DCE counts every address-taken fn as reachable, even one whose `&` sits in a dead fn. With that `&` removed
+the smoke is 38,016 B. When DCE roots only the `&`s in live fns, the writer drops out with no change here. Static
+data grows by 168 B (`_sk_span_skipped` and the trace's four words).
+
+Bench (x86_64, median of 5 interleaved runs, 2.5.10 → 2.6.0): `span_at_filtered` 13 ns (new), `span_at_cycle` 1.262
+us (new; `span_cycle` 1.235 → 1.251 us), `span_cycle_ring` 122 ns (new), `hook_emit` 26 → 28 ns and `log_kv_hook` 26 →
+27 ns (the trace check, and `_sk_emit` now dispatching through `_sk_emit_ts`), `log_kv_ring` 82 → 87 ns,
+`log_kv_ring_wide` 289 → 293 ns, `trace_info` 645 → 646 ns. `err_*`, `timestamp`, `trace_filtered`, `ring_write`
+and `aring_write` unchanged.
+
+### Tests and CI
+
+- New: `tests/tcyr/clock_init.tcyr` (the counter branch natively, 14 rows; the reference-clock branch under
+  `-cpu qemu64` and on cx, 13), `tests/tcyr/level_disable.tcyr` (8 rows; the first test built with a
+  `SAKSHI_DISABLE_<LEVEL>` flag, covering `sakshi_debug` as well as spans) and `tests/tcyr/chrome_trace.tcyr` (36
+  rows; writes a trace, reads it back, checks its records).
+- `sakshi.tcyr` 161 → 238 rows (226 on cx): the cut-line newline, five level-gated span groups, and
+  `sakshi_clock_init` in the clock groups. `level_gate.tcyr` 3 → 10: spans honour `SAKSHI_LEVEL=3`.
+- The bench gains `span_at_filtered`, `span_at_cycle` and `span_cycle_ring`.
+- CI: the build job loads the trace `chrome_trace.tcyr` leaves with Python's `json` and checks its names and args;
+  `build-aarch64` runs `clock_init.tcyr` under `qemu-x86_64-static -cpu qemu64`; `build-cx` runs every test file on
+  cxvm, with the `sakshi.tcyr` floor raised from 149 to 226 rows.
+- Mutation-checked in a scratch copy, one at a time. Reverting the newline guard fails 34 rows. Restoring the exit
+  fails `clock_init.tcyr` under qemu64. Re-testing the level in `_exit_at` fails 6 rows, keeping stale skip counts 1,
+  not recording a full-stack refusal 2. Ignoring the disable mask fails 3 rows of `level_disable.tcyr`. Dropping JSON
+  escaping, the UTF-8 cut or the args fails 1, 2 and 2 rows of `chrome_trace.tcyr`.
+
+### Verified
+
+All on cyrius 6.7.18.
+
+- **Gates.** `cyrius lint` reports no warnings on any file, `cyrius fmt --check` finds every file canonical,
+  `cyrius doc --check` passes (the five new public functions are documented), and `cyrius distlib --check` passes.
+- **Tests.** All seven test files pass on x86_64, under qemu-aarch64 and under wine (PE), and on cxvm (`raw_include`
+  natively, as in CI). AGNOS and both Mach-O targets compile every unit and the smoke. The smoke prints its three lines
+  on x86_64, aarch64 (qemu), PE (wine) and cx. A clean `rm -rf build && cyrius deps && cyrius build` passes and leaves
+  the lock unchanged.
+- **Downstream.** The seven stdlib modules that include sakshi (`log`, `mabda`, `patra`, `sandhi`, `vani`, `yantra`,
+  `yukti`) build and run against this `dist/sakshi.cyr` in place of 6.7.18's `lib/sakshi.cyr`, and none crosses the
+  large-static-data advisory. vani's private calls (`_sk_cpuid_invariant_tsc`, `_sk_clock_init`) still exist.
+- **Version.** `VERSION` 2.6.0, `cyrius.cyml` reads it (`${file:VERSION}`), and `dist/sakshi.cyr` says v2.6.0.
+
+### Moved
+
+- The roadmap had planned `sakshi_log_err`, `sakshi_log_fields` and `: bool` predicates for 2.6.0. They move to 2.7.0,
+  with `_sk_spans_dropped_count`'s promotion to public API.
+
 ## [2.5.10] - 2026-10-13
 
 Fix release: sakshi's static data drops from 69,232 B to 9,088 B. No API or behaviour change.

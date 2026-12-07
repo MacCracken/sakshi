@@ -106,8 +106,41 @@ fn _sk_buf_write_string(buf, pos, cap, s, slen): i64 {
 # Text line formatters (for stderr/file targets)
 # ================================================================
 
+# Internal: end a text line at pos and return its length. Every text line ends
+# in "\n", whatever was cut to fit it.
+#
+# Until 2.6.0 each formatter wrote the newline under the same `pos < cap` guard
+# as the content, so a message that filled the buffer took the newline's byte
+# too: the line was written without one and the next record ran onto it, cut
+# mid-message with no marker. Two records became one line for every
+# line-oriented reader (grep, journald, log shippers). Reported by hoosh 2.11.1,
+# whose model-load line (an operator-chosen path) swallowed the reload
+# confirmation after it. Issue 2026-11-09-log-line-loses-newline-at-256-bytes.
+#
+# Content that leaves room (pos < cap) gets its newline exactly as before, so a
+# line that fits is byte-identical to the old output. Content that reached cap
+# was cut, or fits only without its newline, so the line becomes exactly cap
+# bytes: the content's last 3 kept bytes become "..." (when cap >= 4), and the
+# last byte is the newline. A reader can then tell the line is not the whole
+# message. cap <= 0 writes nothing; the writers never let pos pass cap.
+fn _sk_fmt_end(buf, pos, cap): i64 {
+    if (cap <= 0) { return 0; }
+    if (pos < cap) {
+        store8(buf + pos, 10);
+        return pos + 1;
+    }
+    if (cap >= 4) {
+        store8(buf + cap - 4, 46);
+        store8(buf + cap - 3, 46);
+        store8(buf + cap - 2, 46);
+    }
+    store8(buf + cap - 1, 10);
+    return cap;
+}
+
 # Format a trace line: "[timestamp] [LEVEL] msg\n"
-# Returns bytes written. Caller provides timestamp.
+# Returns bytes written. Caller provides timestamp. A line longer than cap is
+# cut to exactly cap bytes ending in "...\n" (_sk_fmt_end).
 fn _sk_fmt_line(buf, cap, ts, level_str, level_len, msg, msg_len): i64 {
     var pos: i64 = 0;
 
@@ -126,14 +159,11 @@ fn _sk_fmt_line(buf, cap, ts, level_str, level_len, msg, msg_len): i64 {
     # message
     pos = _sk_buf_write_string(buf, pos, cap, msg, msg_len);
 
-    # newline
-    if (pos < cap) { store8(buf + pos, 10); pos = pos + 1; }
-
-    return pos;
+    return _sk_fmt_end(buf, pos, cap);
 }
 
 # Format a span line: "[timestamp] [ACTION] name (elapsed ns)\n"
-# Returns bytes written. Caller provides timestamp.
+# Returns bytes written. Caller provides timestamp. Cut as _sk_fmt_line is.
 fn _sk_fmt_span(buf, cap, ts, action, action_len, name, name_len, elapsed_ns): i64 {
     var pos: i64 = 0;
 
@@ -163,10 +193,7 @@ fn _sk_fmt_span(buf, cap, ts, action, action_len, name, name_len, elapsed_ns): i
         if (pos < cap) { store8(buf + pos, 41); pos = pos + 1; }
     }
 
-    # newline
-    if (pos < cap) { store8(buf + pos, 10); pos = pos + 1; }
-
-    return pos;
+    return _sk_fmt_end(buf, pos, cap);
 }
 
 # ================================================================

@@ -158,10 +158,27 @@ jobs:
           echo "$out" | grep -q "sakshi smoke ok" || { echo "::error::smoke emitted no 'sakshi smoke ok' line"; exit 1; }
 
       - name: Test
-        # Auto-discover every tests/tcyr/*.tcyr (sakshi.tcyr + level_gate.tcyr,
-        # the latter compiled at SAKSHI_LEVEL=3 to prove compile-time level
-        # elimination). Matches scripts/test.sh.
+        # Auto-discover every tests/tcyr/*.tcyr (sakshi.tcyr; level_gate.tcyr,
+        # compiled at SAKSHI_LEVEL=3 to prove compile-time level elimination;
+        # level_disable.tcyr, built with SAKSHI_DISABLE_DEBUG; clock_init.tcyr;
+        # chrome_trace.tcyr; syscall_consts.tcyr). Matches scripts/test.sh.
         run: cyrius test
+
+      - name: The chrome trace parses as JSON
+        # chrome_trace.tcyr (2.6.0) checks the trace it writes byte for byte;
+        # this loads the trace it leaves behind with a parser that is not the
+        # test's own, and checks the escaped name and the args came back intact.
+        run: |
+          python3 -I -c '
+          import json
+          t = json.load(open("/tmp/sakshi_chrome_trace_test.json", encoding="utf-8"))
+          assert [r["ph"] for r in t] == ["B", "i", "B", "E", "B", "E", "E"], t
+          assert t[1]["args"] == {"iter": "42"}, t[1]
+          assert t[2]["name"] == "a\"b\\c\n\t\x01", t[2]
+          assert t[4]["name"] == "x" * 396 + "...", t[4]["name"]
+          assert all(a["ts"] <= b["ts"] for a, b in zip(t, t[1:]))
+          print(len(t), "records parse ✓")
+          '
 
       - name: Raw include of dist/sakshi.cyr (no auto-prepend)
         # tests/tcyr/raw_include.tcyr includes ONLY dist/sakshi.cyr. `cyrius test`
@@ -243,6 +260,24 @@ jobs:
             exit 1;
           }
           echo "aarch64 stderr logging reaches output ✓"
+
+      - name: x86_64 without an invariant TSC (qemu64) — logging returns
+        # 2.6.0, issue 2026-12-06-first-event-exits-without-invariant-tsc. The
+        # qemu64 CPU model clears CPUID 0x80000007 EDX bit 8. Until 2.6.0 the
+        # first event on such a host exited the program with status 1 from
+        # inside sakshi's clock setup; clock_init.tcyr's fallback branch checks
+        # that it now logs, returns, and reports SK_CLOCK_REFERENCE. The same
+        # binary runs the counter branch natively in the build job.
+        run: |
+          mkdir -p build
+          cyrius build tests/tcyr/clock_init.tcyr build/clock_init
+          rc=0; out=$(qemu-x86_64-static -cpu qemu64 build/clock_init 2>&1) || rc=$?
+          echo "$out"
+          [ "$rc" = 0 ] || { echo "::error::clock_init.tcyr exited $rc under -cpu qemu64"; exit 1; }
+          echo "$out" | grep -q "the reference clock: nothing to calibrate" || {
+            echo "::error::qemu64 did not take the reference-clock branch"; exit 1; }
+          echo "$out" | tail -1 | grep -q " passed, 0 failed" || { echo "::error::clock_init.tcyr failed under qemu64"; exit 1; }
+          echo "no invariant TSC: events log and return on the reference clock ✓"
 
   build-windows:
     name: Cross-build + run (Windows PE)
@@ -425,14 +460,15 @@ jobs:
           cxvm < build/repro.cyx
           echo "the bundle compiles for cx and exits 0 on cxvm ✓"
 
-      - name: Tests on cxvm (syscall_consts.tcyr, sakshi.tcyr)
+      - name: Tests on cxvm (every tests/tcyr file but raw_include)
         # sakshi.tcyr fences its three cycle-counter groups off cx and runs a cx
-        # clock group and the UDP refusal instead: 149 rows in 2.5.9, the floor
-        # below, so a fence that swallows the suite cannot pass.
+        # clock group and the UDP refusal instead: 149 rows in 2.5.9, 226 in
+        # 2.6.0, the floor below, so a fence that swallows the suite cannot
+        # pass. clock_init.tcyr takes its reference-clock branch on cx.
         run: |
           set -e
           mkdir -p build
-          for t in syscall_consts sakshi; do
+          for t in syscall_consts sakshi level_gate level_disable clock_init chrome_trace; do
             cyrius build --target=cx "tests/tcyr/$t.tcyr" "build/$t.cyx"
             rc=0; cxvm < "build/$t.cyx" > "build/$t.cx.out" 2>&1 || rc=$?
             last=$(tail -1 "build/$t.cx.out")
@@ -444,7 +480,7 @@ jobs:
             fi
           done
           n=$(tail -1 build/sakshi.cx.out | sed 's/ passed.*//')
-          [ "$n" -ge 149 ] || { echo "::error::sakshi.tcyr ran only $n rows on cxvm (floor 149)"; exit 1; }
+          [ "$n" -ge 226 ] || { echo "::error::sakshi.tcyr ran only $n rows on cxvm (floor 226)"; exit 1; }
           echo "sakshi on cx: $n rows ✓"
 
   security:

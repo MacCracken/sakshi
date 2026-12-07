@@ -1,0 +1,78 @@
+# Test: sakshi_clock_init (2.6.0), and a host with no invariant TSC.
+#
+# Until 2.6.0, sakshi's clock setup called exit(1) on an x86 host whose CPUID
+# 0x80000007 EDX bit 8 (invariant TSC) is clear, and the setup ran lazily inside
+# the first event, so the first sakshi_error / _info / span on such a host ended
+# the caller. Issue 2026-12-06-first-event-exits-without-invariant-tsc.
+#
+# Natively this checks the counter branch. CI's build-aarch64 lane also runs the
+# x86_64 build under `qemu-x86_64-static -cpu qemu64`, a CPU model with the bit
+# clear, and there it checks the fallback branch; run that by hand with
+#   cyrius build tests/tcyr/clock_init.tcyr build/clock_init
+#   qemu-x86_64 -cpu qemu64 build/clock_init
+# The 2.5.10 sources print the panic line there and exit 1 at "first event".
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+# The clock this host should end up on.
+var want = SK_CLOCK_COUNTER;
+#ifdef CYRIUS_ARCH_X86
+if (_sk_cpuid_invariant_tsc() == 0) { want = SK_CLOCK_REFERENCE; }
+#endif
+#ifdef CYRIUS_TARGET_AGNOS
+want = SK_CLOCK_REFERENCE;
+#endif
+#ifdef CYRIUS_TARGET_CX
+want = SK_CLOCK_REFERENCE;
+#endif
+
+test_group("sakshi_clock_init runs the setup once and names the clock");
+#ifndef CYRIUS_TARGET_AGNOS
+assert_eq(_sk_clock_init_done, 0, "nothing has run the setup yet");
+#endif
+var src = sakshi_clock_init();
+assert_eq(src, want, "the clock in force is the one this host can use");
+#ifndef CYRIUS_TARGET_AGNOS
+assert_eq(_sk_clock_init_done, 1, "sakshi_clock_init ran the setup");
+#endif
+var freq = _sk_tsc_freq_hz;
+var scale = _sk_tsc_scale;
+assert_eq(sakshi_clock_init(), src, "a second call gives the same answer");
+assert_eq(_sk_tsc_freq_hz, freq, "and does not recalibrate");
+assert_eq(_sk_tsc_scale, scale, "nor install a new scale");
+
+test_group("events log and return on whichever clock is in force");
+var t0 = _sk_now_ns();
+# 2.5.10 exited here on a host without an invariant TSC (or at the first event
+# before it, had sakshi_clock_init not run the setup already).
+sakshi_error("clock_init.tcyr: first event", 28);
+sakshi_span_enter("clock_init", 10);
+var elapsed = sakshi_span_exit();
+var t1 = _sk_now_ns();
+assert_gt(t0, 0, "timestamps are non-zero");
+assert_gte(t1, t0, "and monotonic");
+assert_gte(elapsed, 0, "a span's elapsed is not negative");
+assert_eq(sakshi_span_depth(), 0, "the span closed");
+
+if (src == SK_CLOCK_REFERENCE) {
+    test_group("the reference clock: nothing to calibrate");
+    #ifndef CYRIUS_TARGET_AGNOS
+    assert_eq(_sk_tsc_scale, 0, "no scale is installed");
+    assert_eq(sakshi_clock_recalibrate(), 0, "recalibrate measures nothing and says so");
+    #endif
+    assert_eq(sakshi_clock_init(), SK_CLOCK_REFERENCE, "and the reference clock stays in force");
+}
+if (src == SK_CLOCK_COUNTER) {
+    test_group("the counter: calibrated, and recalibrates");
+    assert_gt(_sk_tsc_freq_hz, 0, "a frequency was measured or read");
+    assert_gt(_sk_tsc_scale, 0, "a scale is installed");
+    assert_gt(sakshi_clock_recalibrate(), 0, "recalibrate gives a frequency");
+    assert_eq(sakshi_clock_init(), SK_CLOCK_COUNTER, "and the counter stays in force");
+}
+
+var r = assert_summary();

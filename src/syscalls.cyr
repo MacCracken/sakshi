@@ -37,7 +37,6 @@
 const _SK_SYS_WRITE         = 1;
 const _SK_SYS_OPEN          = 7;
 const _SK_SYS_CLOSE         = 6;
-const _SK_SYS_EXIT          = 0;
 # The reference clock (clock.cyr _sk_clock_now_ns_raw): uptime_us first,
 # uptime_ms only when it answers -1. agnos has no reroute for either. ⚠ 95 is
 # Linux `umask`, so these must stay inside the CYRIUS_TARGET_AGNOS guard.
@@ -52,7 +51,6 @@ const _SK_SYS_OPEN          = 2;
 const _SK_SYS_CLOSE         = 3;
 const _SK_SYS_SOCKET        = 41;
 const _SK_SYS_SENDTO        = 44;
-const _SK_SYS_EXIT          = 60;
 # nanosleep: the calibration window in clock.cyr _sk_clock_init (x86 only).
 # Routed to Sleep on Windows and to poll on x86 macOS.
 const _SK_SYS_NANOSLEEP     = 35;
@@ -63,7 +61,6 @@ const _SK_SYS_NANOSLEEP     = 35;
 const _SK_SYS_OPENAT        = 56;
 const _SK_SYS_CLOSE         = 57;
 const _SK_SYS_WRITE         = 64;
-const _SK_SYS_EXIT          = 93;
 const _SK_SYS_SOCKET        = 198;
 const _SK_SYS_SENDTO        = 206;
 const _SK_AT_FDCWD          = 0 - 100;
@@ -73,7 +70,7 @@ const _SK_AT_FDCWD          = 0 - 100;
 # CYRIUS_ARCH_*, so neither arm above is taken there; until 2.5.9 no number
 # but clock_gettime was defined on cx and any program that included sakshi
 # failed to compile for cx (cyrius issue 2026-10-11-sakshi-fold-has-no-cx-arm).
-# The .cyx guest ABI is x86_64-Linux numbered. cxvm serves these four with
+# The .cyx guest ABI is x86_64-Linux numbered. cxvm serves these three with
 # pointer translation (cyrius docs/platform-status.md § cyrius-x guest
 # contract; lib/syscalls.cyr's CX arm), plus clock_gettime below. Everything
 # else reaches the host kernel raw, with guest offsets where it expects
@@ -83,7 +80,6 @@ const _SK_AT_FDCWD          = 0 - 100;
 const _SK_SYS_WRITE         = 1;
 const _SK_SYS_OPEN          = 2;
 const _SK_SYS_CLOSE         = 3;
-const _SK_SYS_EXIT          = 60;
 #endif
 
 # clock_gettime: the reference clock in clock.cyr _sk_clock_now_ns_raw, on every
@@ -93,6 +89,22 @@ const _SK_SYS_EXIT          = 60;
 # GetTickCount64 (the fallback when QueryPerformanceFrequency fails). On cx,
 # cxvm serves it from the host's own clock and fills the Linux timespec.
 const _SK_SYS_CLOCK_GETTIME = 228;
+#endif
+
+# getpid / gettid: the "pid" and "tid" of a chrome trace's records (output.cyr,
+# 2.6.0). Linux only, native numbers on each arch, as lib/syscalls' Linux peers
+# issue them; CYRIUS_TARGET_LINUX is defined for x86_64 and aarch64 Linux and for
+# no other target. Every other target writes 1 / 1 and defines neither: macOS's
+# gettid is __thread_selfid, not 186, and Windows and cx route neither number.
+#ifdef CYRIUS_TARGET_LINUX
+#ifdef CYRIUS_ARCH_X86
+const _SK_SYS_GETPID        = 39;
+const _SK_SYS_GETTID        = 186;
+#endif
+#ifdef CYRIUS_ARCH_AARCH64
+const _SK_SYS_GETPID        = 172;
+const _SK_SYS_GETTID        = 178;
+#endif
 #endif
 
 #ifdef CYRIUS_TARGET_WIN

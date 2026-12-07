@@ -60,6 +60,21 @@ fn bench_span_cycle() {
     return 0;
 }
 
+# Level-gated spans (2.6.0). Filtered out at the default INFO level, the case
+# issue 2026-11-11-span-enter-has-no-level-check measured: no clock read, no emit.
+fn bench_span_at_filtered() {
+    sakshi_span_enter_at(SK_DEBUG, "b", 1);
+    sakshi_span_exit_at(SK_DEBUG);
+    return 0;
+}
+
+# Let through: span_cycle plus the gate.
+fn bench_span_at_cycle() {
+    sakshi_span_enter_at(SK_INFO, "b", 1);
+    sakshi_span_exit_at(SK_INFO);
+    return 0;
+}
+
 # ================================================================
 # Subscriber hook dispatch — fncall6 overhead measurement (v2.1.0)
 # ================================================================
@@ -181,6 +196,14 @@ var b7 = bench_new("span_cycle");
 bench_run_batch(b7, &bench_span_cycle, 10000, 100);
 bench_report(b7);
 
+var b7a = bench_new("span_at_filtered");
+bench_run_batch(b7a, &bench_span_at_filtered, 10000, 100);
+bench_report(b7a);
+
+var b7b = bench_new("span_at_cycle");
+bench_run_batch(b7b, &bench_span_at_cycle, 10000, 100);
+bench_report(b7b);
+
 # Route events to a noop hook — isolates the fncall6 dispatch cost.
 sakshi_set_emit_hook(&_bench_noop_hook);
 var b8 = bench_new("hook_emit");
@@ -218,6 +241,13 @@ sakshi_ring_clear();
 var b12 = bench_new("log_kv_ring_wide");
 bench_run_batch(b12, &bench_log_kv_ring_wide, 10000, 100);
 bench_report(b12);
+sakshi_ring_clear();
+
+# A level-less span into the ring: what the ushma / rasayan ports paid per call
+# for a DEBUG span before span_at_filtered existed.
+var b13 = bench_new("span_cycle_ring");
+bench_run_batch(b13, &bench_span_cycle, 10000, 100);
+bench_report(b13);
 sakshi_ring_clear();
 if (devnull >= 0) { sakshi_set_output_fd(devnull); }
 

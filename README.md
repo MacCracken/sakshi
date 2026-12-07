@@ -8,8 +8,9 @@ In Advaita Vedanta, the *sakshi* is pure observer-consciousness — always prese
 
 - **Error codes** — Packed i64 error representation (code + category in a single integer). Zero-alloc error creation and propagation.
 - **Tracing** — Structured log output with levels (fatal, error, warn, info, debug, trace). Fixed-buffer formatting. No heap allocation on the hot path.
-- **Spans** — Function enter/exit tracking with timing. Nestable context for tracing call chains.
+- **Spans** — Function enter/exit tracking with timing. Nestable context for tracing call chains. Level-gated spans (`sakshi_span_enter_at(SK_DEBUG, …)`) cost a compare when their level is filtered out.
 - **Output targets** — stderr, file, ring buffer, lock-free atomic ring, UDP, and a subscriber hook. Runtime-selectable via `sakshi_set_output`.
+- **Chrome trace** — Spans and log events written as Trace Event JSON for chrome://tracing and Perfetto, beside whichever output target is selected (`sakshi_output_chrome_trace`).
 
 ## Design Principles
 
@@ -26,12 +27,13 @@ sakshi/
     lib.cyr         — public API, includes all modules (internal consumers start here)
     syscalls.cyr    — arch-dispatched syscall numbers (x86_64 / aarch64 / AGNOS / cx)
     clock.cyr       — cycle-counter timestamps (rdtsc / cntvct_el0), calibrated and
-                      anchored to the platform monotonic clock (cx reads that clock)
+                      anchored to the platform monotonic clock (cx, and x86 with no
+                      invariant TSC, read that clock)
     error.cyr       — packed error codes, categories, context
     trace.cyr       — log levels, structured output, fixed buffers
     span.cyr        — enter/exit tracking, timing
     format.cyr      — timestamp, level, and message formatting; binary event header
-    output.cyr      — stderr, file, ring, atomic ring, UDP, hook targets
+    output.cyr      — stderr, file, ring, atomic ring, UDP, hook targets; chrome trace
   dist/
     sakshi.cyr      — generated single-file bundle (external consumers)
     sakshi.deps     — the stdlib leaves the bundle needs (fnptr, atomic)
@@ -72,6 +74,24 @@ sakshi_debug("fd=", 3);
 sakshi_span_enter("boot_init", 9);
 # ... work ...
 sakshi_span_exit();
+
+# Level-gated spans: filtered out at the default INFO level, so no clock read
+# and no event. Close with the same level.
+fn parse_header(p) {
+    sakshi_span_enter_at(SK_DEBUG, "parse_header", 12);
+    defer { sakshi_span_exit_at(SK_DEBUG); }
+    # ... work ...
+}
+
+# Clock setup now rather than in the first event (10-80 ms on x86), and which
+# clock is in force: SK_CLOCK_COUNTER, or SK_CLOCK_REFERENCE on a host with no
+# usable cycle counter.
+var clock = sakshi_clock_init();
+
+# Chrome trace: every span and log event also goes to trace.json
+sakshi_output_chrome_trace("trace.json");
+# ...
+sakshi_output_chrome_trace_close();
 ```
 
 ## The dist bundle
@@ -91,7 +111,9 @@ compile-verify proves on every target, and the leaves its requires block include
 Constraints the bundle carries (the same as `src/lib.cyr`):
 
 - Single-threaded only, EXCEPT the `SK_OUT_ATOMIC_RING` target, which is
-  multi-producer safe.
+  multi-producer safe. (A chrome trace takes log events from any thread on its
+  own track; its spans are single-threaded like every span.)
+- Text lines are at most 256 bytes; a longer one is cut and ends in `...`.
 - UDP output is unencrypted and unauthenticated.
 - Monotonic timestamps overflow i64 after ~292 years of uptime.
 - Zero heap allocation.

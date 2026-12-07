@@ -33,6 +33,21 @@ enum _SkSpanConst {
 # cumulative "how much tracing was lost" figure, not a gauge.
 var _sk_spans_dropped: i64 = 0;
 
+# Level-gated spans that were opened but not pushed (2.6.0), counted per stack
+# depth: entry d (8 bytes) counts the sakshi_span_enter_at calls made while d
+# spans were on the stack that pushed nothing, because their level was filtered
+# out or the stack was full. sakshi_span_exit_at consumes one of these before it
+# pops anything, so each _at exit undoes exactly what its _at enter did, even if
+# the level changed in between. Re-testing the level at exit could not: a span
+# skipped at INFO and exited after a switch to DEBUG would pop its parent, and
+# one pushed at DEBUG and exited after a switch to INFO would hold its slot for
+# good (16 of those and every span is dropped).
+#
+# Popping depth d + 1 back to d zeroes entry d + 1 (sakshi_span_exit), so every
+# entry above the current depth is 0 and a push starts with a clean count.
+# 17 entries, depth 0..16.
+var _sk_span_skipped: u8[136];
+
 # Enter a span — push name + timestamp onto the stack.
 # One _sk_now_ns per call: the same reading seeds both the stack start time
 # and the emitted event's timestamp.
@@ -99,6 +114,9 @@ fn sakshi_span_exit(): i64 {
     # that follow it and hand them to the formatter to dereference.
     if (_sk_span_depth > _SK_MAX_SPANS) { _sk_span_depth = _SK_MAX_SPANS; }
     if (_sk_span_depth <= 0) { return 0; }
+    # Level-gated spans skipped inside the one being popped are closed by now in
+    # balanced use; zero their count so the next push at this depth starts clean.
+    store64(&_sk_span_skipped + _sk_span_depth * 8, 0);
     _sk_span_depth = _sk_span_depth - 1;
     var offset = _sk_span_depth * 24;
     var name = load64(&_sk_span_stack + offset);
@@ -109,6 +127,85 @@ fn sakshi_span_exit(): i64 {
 
     _sk_emit_span(ts, SK_SPAN_EXIT, "EXIT", 4, name, name_len, elapsed);
     return elapsed;
+}
+
+# Enter a span at a log level (2.6.0): pushed and emitted exactly as by
+# sakshi_span_enter when `level` passes the runtime level (sakshi_set_level),
+# and otherwise skipped before the clock is read, at the cost of a compare and a
+# counter. Close it with sakshi_span_exit_at, passing the same level:
+#
+#   fn ideal_gas_volume(n, t, p) {
+#       sakshi_span_enter_at(SK_DEBUG, "ideal_gas_volume", 16);
+#       defer { sakshi_span_exit_at(SK_DEBUG); }
+#       ...
+#   }
+#
+# This is the shape of Rust's `#[tracing::instrument(level = "debug")]`. The
+# level-less sakshi_span_enter / _exit keep their meaning: always on. Issue
+# 2026-11-11-span-enter-has-no-level-check, from the ushma and rasayan ports,
+# which measured a filtered-out raw span at 192-204 ns per call into the ring
+# buffer, against 8 ns for the function it wrapped, and wrote their own
+# level-gated wrappers to avoid it.
+#
+# A level compiled out (`#define SAKSHI_LEVEL`, `-D SAKSHI_DISABLE_<LEVEL>`)
+# returns at once and records nothing; its exit does the same.
+#
+# Returns 0 when the span was pushed or skipped by its level, and the same
+# non-zero drop count as sakshi_span_enter when the stack was full. Unlike a
+# refused sakshi_span_enter, a refused _at span is recorded, so its exit does
+# not pop the span below it.
+#
+# The gate and the skip record are written out here and in sakshi_span_exit_at
+# rather than called: a filtered-out pair then makes no call beyond the two
+# public ones. Keep the two gates identical, or an exit would undo what its
+# enter did not.
+fn sakshi_span_enter_at(level, name, name_len): i64 {
+    # Compiled out: `#define SAKSHI_LEVEL` or a SAKSHI_DISABLE_<LEVEL> flag
+    # (trace.cyr's _SK_LEVEL_CEIL, _SK_LEVEL_OFF). Nothing to record.
+    if (level > _SK_LEVEL_CEIL) { return 0; }
+    if (_SK_LEVEL_OFF != 0) {
+        if (level >= 0) {
+            if (((_SK_LEVEL_OFF >> level) & 1) != 0) { return 0; }
+        }
+    }
+    var dropped = 0;
+    if (level <= _sk_log_level) {
+        dropped = sakshi_span_enter(name, name_len);
+        if (dropped == 0) { return 0; }
+    }
+    # Filtered out by the runtime level, or refused by a full stack: record it
+    # against the current depth for the exit to consume.
+    var d = _sk_span_depth;
+    if (d < 0) { d = 0; }
+    if (d > _SK_MAX_SPANS) { d = _SK_MAX_SPANS; }
+    store64(&_sk_span_skipped + d * 8, load64(&_sk_span_skipped + d * 8) + 1);
+    return dropped;
+}
+
+# Exit a span opened by sakshi_span_enter_at, passing the same level. When that
+# enter pushed the span, this pops and emits it exactly as sakshi_span_exit
+# does and returns the elapsed ns, even if the runtime level has since been
+# raised past `level`: the trace keeps its ENTER/EXIT pairs whole. When the enter
+# skipped it, this pops nothing and returns 0, even if the level has since been
+# lowered to let `level` through. It decides from what the enter recorded, not
+# from the current level, which is what keeps the stack balanced.
+fn sakshi_span_exit_at(level): i64 {
+    # The same compile-time gate as sakshi_span_enter_at.
+    if (level > _SK_LEVEL_CEIL) { return 0; }
+    if (_SK_LEVEL_OFF != 0) {
+        if (level >= 0) {
+            if (((_SK_LEVEL_OFF >> level) & 1) != 0) { return 0; }
+        }
+    }
+    var d = _sk_span_depth;
+    if (d < 0) { d = 0; }
+    if (d > _SK_MAX_SPANS) { d = _SK_MAX_SPANS; }
+    var skipped = load64(&_sk_span_skipped + d * 8);
+    if (skipped > 0) {
+        store64(&_sk_span_skipped + d * 8, skipped - 1);
+        return 0;
+    }
+    return sakshi_span_exit();
 }
 
 # Get current span depth
@@ -123,9 +220,10 @@ fn sakshi_span_depth(): i64 {
 # it to a documented accessor is a MINOR change (new public surface).
 #
 # This said "left for 2.5.0", and 2.5.0 is now shipped — but as the P(-1)
-# hardening sweep, which adds no features by definition. Retargeted to 2.6.0,
-# alongside the sakshi_log_err / sakshi_log_fields arc that the roadmap moved for
-# the same reason. It is a one-line alias whenever that release is cut.
+# hardening sweep, which adds no features by definition. It goes with the
+# sakshi_log_err / sakshi_log_fields arc, which the roadmap moved for the same
+# reason; 2.6.0 became the toolchain and consumer-issue minor instead, so that
+# arc is now 2.7.0. It is a one-line alias whenever that release is cut.
 fn _sk_spans_dropped_count(): i64 {
     return _sk_spans_dropped;
 }

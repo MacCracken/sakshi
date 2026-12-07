@@ -1,0 +1,193 @@
+# Test: the chrome trace sink, Trace Event JSON for chrome://tracing / Perfetto
+# (2.6.0, issue 2026-11-11-no-chrome-trace-export).
+#
+# Writes a trace to /tmp/sakshi_chrome_trace_test.json, reads it back and checks
+# its records byte for byte where they are deterministic. CI's build job also
+# loads the file with Python's json module after `cyrius test`, as a parser that
+# is not this test's.
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+var ct_path = "/tmp/sakshi_chrome_trace_test.json";
+
+# The trace, read back.
+var ct_file: u8[8192];
+var ct_len: i64 = 0;
+fn _ct_read(path): i64 {
+    ct_len = 0;
+    var fd = _sk_open(path, 0, 0);
+    if (fd < 0) { return fd; }
+    var n = sys_read(fd, &ct_file, 8192);
+    while (n > 0) {
+        ct_len = ct_len + n;
+        if (ct_len >= 8192) { break; }
+        n = sys_read(fd, &ct_file + ct_len, 8192 - ct_len);
+    }
+    sys_close(fd);
+    return ct_len;
+}
+
+# Occurrences of needle (nlen bytes) in the trace.
+fn _ct_count(needle, nlen): i64 {
+    var hits = 0;
+    var i = 0;
+    while (i + nlen <= ct_len) {
+        var j = 0;
+        while (j < nlen && load8(&ct_file + i + j) == load8(needle + j)) { j = j + 1; }
+        if (j == nlen) { hits = hits + 1; }
+        i = i + 1;
+    }
+    return hits;
+}
+
+# Occurrences of the NUL-terminated string s in the trace.
+fn _ct_has(s): i64 {
+    return _ct_count(s, strlen(s));
+}
+
+# The pid every record carries: getpid on Linux, 1 elsewhere.
+var ct_pid = 1;
+#ifdef CYRIUS_TARGET_LINUX
+ct_pid = sys_getpid();
+#endif
+
+test_group("chrome trace: open, record, close");
+assert_eq(sakshi_output_chrome_trace_close(), 0, "closing with no trace open is a no-op");
+var ct_fd = sakshi_output_chrome_trace(ct_path);
+assert_gt(ct_fd, 0, "the trace file opens");
+
+# The trace sits beside the output target: send the log to the ring and check
+# the ring still gets every event.
+sakshi_output_buffer();
+sakshi_ring_clear();
+sakshi_span_enter("solver_step", 11);
+sakshi_info("converged", 9);
+sakshi_log_kv(SK_WARN, "residual", 8, "iter", 4, "42", 2);
+sakshi_debug("filtered", 8);               # below INFO: in neither
+
+# A name that needs escaping: a"b\c, a newline, a tab, a 0x01 byte.
+var ct_esc[16];
+_sk_memcpy(&ct_esc, "a\"b\\c", 5);
+store8(&ct_esc + 5, 10);
+store8(&ct_esc + 6, 9);
+store8(&ct_esc + 7, 1);
+sakshi_span_enter(&ct_esc, 8);
+sakshi_span_exit();
+sakshi_span_exit();
+
+# Level-gated spans: a filtered-out one writes nothing, a passing one a pair.
+sakshi_span_enter_at(SK_DEBUG, "dbg_span", 8);
+sakshi_span_exit_at(SK_DEBUG);
+sakshi_span_enter_at(SK_INFO, "info_span", 9);
+sakshi_span_exit_at(SK_INFO);
+assert_eq(sakshi_ring_event_count(), 8, "the ring target got its 8 events too");
+sakshi_set_output(SK_OUT_STDERR);
+sakshi_ring_clear();
+
+# Over-long names. 500 x is cut to 397 x and "...". 396 x then "é" (2 bytes)
+# then y: the cut would land between é's two bytes, so é goes whole.
+var ct_long[520];
+for (var ci = 0; ci < 520; ci = ci + 1) { store8(&ct_long + ci, 120); }
+sakshi_span_enter(&ct_long, 500);
+sakshi_span_exit();
+var ct_utf[520];
+for (var ci = 0; ci < 520; ci = ci + 1) { store8(&ct_utf + ci, 121); }
+for (var ci = 0; ci < 396; ci = ci + 1) { store8(&ct_utf + ci, 120); }
+store8(&ct_utf + 396, 0xC3);
+store8(&ct_utf + 397, 0xA9);
+sakshi_info(&ct_utf, 420);
+assert_eq(sakshi_output_chrome_trace_close(), 0, "close returns 0");
+assert_eq(_sk_chrome_fd, 0 - 1, "and no trace is open");
+sakshi_info("after the close", 15);       # not in the trace
+
+test_group("chrome trace: the file is one JSON array of the records");
+assert_gt(_ct_read(ct_path), 0, "the trace reads back");
+assert_eq(_ct_has("[\n{\"name\":\"solver_step\",\"ph\":\"B\",\"ts\":"), 1, "it opens the array with the first record");
+assert_eq(load8(&ct_file + ct_len - 4), 125, "the last record ends in }");
+assert_eq(load8(&ct_file + ct_len - 3), 10, "then a newline");
+assert_eq(load8(&ct_file + ct_len - 2), 93, "then ]");
+assert_eq(load8(&ct_file + ct_len - 1), 10, "and a final newline");
+assert_eq(_ct_has("},\n{"), 10, "11 records, 10 separators");
+assert_eq(_ct_has("\"ph\":\"B\""), 4, "4 B records");
+assert_eq(_ct_has("\"ph\":\"E\""), 4, "4 E records");
+assert_eq(_ct_has("\"ph\":\"i\",\"s\":\"t\""), 3, "3 instants");
+
+test_group("chrome trace: the records' fields");
+assert_eq(_ct_has("{\"name\":\"converged\",\"cat\":\"INFO\",\"ph\":\"i\",\"s\":\"t\",\"ts\":"), 1,
+  "a log event is an instant with its level");
+assert_eq(_ct_has("{\"name\":\"residual\",\"cat\":\"WARN\",\"ph\":\"i\""), 1, "a kv event keeps its message whole");
+assert_eq(_ct_has(",\"args\":{\"iter\":\"42\"}}"), 1, "and carries its pair as args");
+assert_eq(_ct_has("filtered"), 0, "a filtered-out event is not in the trace");
+assert_eq(_ct_has("dbg_span"), 0, "nor is a filtered-out span");
+assert_eq(_ct_has("{\"name\":\"info_span\",\"ph\":\"B\""), 1, "a passing level-gated span is");
+assert_eq(_ct_has("after the close"), 0, "nothing after the close");
+assert_eq(_ct_has("{\"name\":\"a\\\"b\\\\c\\n\\t\\u0001\",\"ph\":\"B\""), 1, "a name is JSON-escaped");
+
+# pid / tid. This test is single-threaded, so tid == pid on Linux; 1 elsewhere.
+var ct_ids[64];
+var ct_ids_len = 0;
+_sk_memcpy(&ct_ids, ",\"pid\":", 7);
+ct_ids_len = _sk_buf_write_number(&ct_ids, 7, 64, ct_pid);
+_sk_memcpy(&ct_ids + ct_ids_len, ",\"tid\":", 7);
+ct_ids_len = _sk_buf_write_number(&ct_ids, ct_ids_len + 7, 64, ct_pid);
+store8(&ct_ids + ct_ids_len, 125);
+ct_ids_len = ct_ids_len + 1;
+assert_eq(_ct_count(&ct_ids, ct_ids_len), 10, "every record without args ends in this process's pid and tid");
+
+# ts: microseconds with exactly three decimals.
+assert_eq(_ct_has(",\"ts\":"), 11, "every record has a ts");
+
+test_group("chrome trace: long names are cut whole");
+var ct_want[420];
+_sk_memcpy(&ct_want, "\"name\":\"", 8);
+for (var ci = 0; ci < 397; ci = ci + 1) { store8(&ct_want + 8 + ci, 120); }
+_sk_memcpy(&ct_want + 405, "...\"", 4);
+assert_eq(_ct_count(&ct_want, 409), 2, "a 500-byte name is cut to 400 bytes ending in ... (B and E)");
+_sk_memcpy(&ct_want + 404, "...\"", 4);
+assert_eq(_ct_count(&ct_want, 408), 1, "a cut inside a UTF-8 sequence drops the whole sequence");
+var ct_lead[8];
+store8(&ct_lead, 0xC3);
+assert_eq(_ct_count(&ct_lead, 1), 0, "so no lone lead byte is left");
+
+test_group("chrome trace: reopening replaces the file cleanly");
+sakshi_output_chrome_trace(ct_path);
+sakshi_span_enter("one", 3);
+# Reopen while open: the first trace is closed (with its ]) before the file is
+# truncated, so the new trace starts clean.
+sakshi_output_chrome_trace(ct_path);
+sakshi_span_exit();
+sakshi_output_chrome_trace_close();
+_ct_read(ct_path);
+assert_eq(_ct_has("[\n"), 1, "one array opener");
+assert_eq(_ct_has("]\n"), 1, "one array closer");
+assert_eq(_ct_has("{\"name\":\"one\",\"ph\":\"E\""), 1, "the second trace holds the exit");
+assert_eq(_ct_has("\"ph\":\"B\""), 0, "and not the first trace's enter");
+assert_eq(load8(&ct_file), 91, "the file starts with [");
+
+# An empty trace is the empty array.
+sakshi_output_chrome_trace(ct_path);
+sakshi_output_chrome_trace_close();
+_ct_read(ct_path);
+assert_eq(ct_len, 5, "an empty trace is [, two newlines and ]");
+
+test_group("chrome trace: a path that cannot be opened");
+assert_lt(sakshi_output_chrome_trace("/nonexistent-sakshi-dir/t.json"), 0, "returns a negative errno");
+assert_eq(_sk_chrome_fd, 0 - 1, "and leaves no trace open");
+
+# Leave the trace CI loads with json.load in place.
+sakshi_output_chrome_trace(ct_path);
+sakshi_span_enter("solver_step", 11);
+sakshi_log_kv(SK_WARN, "residual", 8, "iter", 4, "42", 2);
+sakshi_span_enter(&ct_esc, 8);
+sakshi_span_exit();
+sakshi_span_enter(&ct_utf, 420);
+sakshi_span_exit();
+sakshi_span_exit();
+sakshi_output_chrome_trace_close();
+
+var r = assert_summary();

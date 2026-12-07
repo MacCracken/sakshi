@@ -1,0 +1,49 @@
+# Test: a per-level disable flag (2.6.0).
+#
+# `SAKSHI_DISABLE_<LEVEL>` compiles out one level whatever the threshold says
+# (trace.cyr's header). Until 2.6.0 no test built with one. This unit disables
+# DEBUG alone: the threshold stays at its default (5) and the runtime level is
+# TRACE, so a DEBUG event or span that does not appear was compiled out by the
+# flag, while TRACE, one level more verbose, still appears.
+#
+# The `#define` must precede the sakshi include, as level_gate.tcyr's does.
+#define SAKSHI_DISABLE_DEBUG 1
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+var ld_count: i64 = 0;
+fn _ld_count_hook(ts, level, category, msg, msg_len, elapsed_ns) {
+    ld_count = ld_count + 1;
+    return 0;
+}
+
+sakshi_set_emit_hook(&_ld_count_hook);
+sakshi_set_level(SK_TRACE);
+
+test_group("SAKSHI_DISABLE_DEBUG drops debug events, keeps trace");
+sakshi_debug("d", 1);
+assert_eq(ld_count, 0, "sakshi_debug compiled out");
+sakshi_trace("t", 1);
+assert_eq(ld_count, 1, "sakshi_trace kept");
+sakshi_info("i", 1);
+assert_eq(ld_count, 2, "sakshi_info kept");
+
+test_group("SAKSHI_DISABLE_DEBUG drops debug spans, keeps trace spans");
+sakshi_span_enter_at(SK_DEBUG, "d", 1);
+assert_eq(sakshi_span_depth(), 0, "a DEBUG span pushes nothing");
+sakshi_span_exit_at(SK_DEBUG);
+assert_eq(ld_count, 2, "and emits nothing");
+sakshi_span_enter_at(SK_TRACE, "t", 1);
+assert_eq(sakshi_span_depth(), 1, "a TRACE span is pushed");
+sakshi_span_exit_at(SK_TRACE);
+assert_eq(sakshi_span_depth(), 0, "and popped");
+assert_eq(ld_count, 4, "with its ENTER and EXIT");
+
+sakshi_clear_emit_hook();
+
+var r = assert_summary();

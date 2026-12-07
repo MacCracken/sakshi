@@ -45,6 +45,25 @@ assert_eq(lg_count, 3, "debug+trace compiled out despite runtime TRACE");
 sakshi_fatal("f", 1);
 assert_eq(lg_count, 4, "fatal always emitted regardless of threshold");
 
+# Level-gated spans honour the same threshold (2.6.0). Runtime TRACE would let a
+# DEBUG span through, so a span that does not appear was compiled out.
+test_group("level-gated spans honour SAKSHI_LEVEL=3");
+sakshi_span_enter("parent", 6);
+assert_eq(lg_count, 5, "the parent's ENTER");
+sakshi_span_enter_at(SK_DEBUG, "d", 1);
+sakshi_span_enter_at(SK_TRACE, "t", 1);
+assert_eq(sakshi_span_depth(), 1, "DEBUG and TRACE spans push nothing");
+sakshi_span_exit_at(SK_TRACE);
+sakshi_span_exit_at(SK_DEBUG);
+assert_eq(sakshi_span_depth(), 1, "and their exits pop nothing: the parent is open");
+assert_eq(lg_count, 5, "no event from either");
+sakshi_span_enter_at(SK_INFO, "i", 1);
+assert_eq(sakshi_span_depth(), 2, "an INFO span is compiled in");
+sakshi_span_exit_at(SK_INFO);
+sakshi_span_exit();
+assert_eq(sakshi_span_depth(), 0, "unwound");
+assert_eq(lg_count, 8, "INFO's ENTER and EXIT and the parent's EXIT");
+
 sakshi_clear_emit_hook();
 
 var r = assert_summary();

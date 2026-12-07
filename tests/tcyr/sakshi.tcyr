@@ -246,6 +246,77 @@ var gtext_len = 0;
 assert_gt(sakshi_ring_decode_event(&graw, gn, &gtext, 256, &gtext_len), 0, "valid event still decodes");
 
 # ================================================================
+# A line that fills its buffer keeps its newline (2.6.0)
+# ================================================================
+test_group("a text line that fills its buffer keeps its newline");
+
+# Issue 2026-11-09-log-line-loses-newline-at-256-bytes. The newline shared the
+# content's `pos < cap` guard, so a message that filled the buffer took its byte:
+# the line went out without one and the next record ran onto it. _sk_emit and
+# _sk_emit_span format into 256 bytes, the size used here.
+#
+# "[12345] [INFO] " is 15 bytes, so a 240-byte message is 255 content bytes plus
+# the newline: the longest line that fits.
+var nl_msg[320];
+for (var nli = 0; nli < 320; nli = nli + 1) { store8(&nl_msg + nli, 120); }
+var nl_buf[256];
+assert_eq(_sk_fmt_line(&nl_buf, 256, 12345, "INFO", 4, &nl_msg, 9), 25, "a short line: 15 + 9 + newline");
+assert_eq(load8(&nl_buf + 23), 120, "a short line ends in its last message byte");
+assert_eq(load8(&nl_buf + 24), 10, "then its newline, as before 2.6.0");
+assert_eq(_sk_fmt_line(&nl_buf, 256, 12345, "INFO", 4, &nl_msg, 240), 256,
+  "cap - 1 content bytes fit with the newline");
+assert_eq(load8(&nl_buf + 254), 120, "nothing cut at cap - 1");
+assert_eq(load8(&nl_buf + 255), 10, "and the newline is the 256th byte");
+
+# One byte more and the content alone fills the buffer: it is cut, the cut is
+# marked, and the line still ends in a newline. Same at cap + 1 and at 300.
+fn _nl_check_cut(buf, msg, msg_len) {
+    assert_eq(_sk_fmt_line(buf, 256, 12345, "INFO", 4, msg, msg_len), 256, "an over-long line is cut to cap");
+    assert_eq(load8(buf + 251), 120, "message bytes up to the marker");
+    assert_eq(load8(buf + 252), 46, "cut marker '.'");
+    assert_eq(load8(buf + 253), 46, "cut marker '..'");
+    assert_eq(load8(buf + 254), 46, "cut marker '...'");
+    assert_eq(load8(buf + 255), 10, "and the line still ends in a newline");
+    return 0;
+}
+_nl_check_cut(&nl_buf, &nl_msg, 241);
+_nl_check_cut(&nl_buf, &nl_msg, 242);
+_nl_check_cut(&nl_buf, &nl_msg, 300);
+
+# Spans: "[12345] [ENTER] " is 16 bytes, so a 300-byte name is cut.
+assert_eq(_sk_fmt_span(&nl_buf, 256, 12345, "ENTER", 5, &nl_msg, 300, 0), 256, "an over-long ENTER is cut to cap");
+assert_eq(load8(&nl_buf + 254), 46, "ENTER cut is marked");
+assert_eq(load8(&nl_buf + 255), 10, "ENTER keeps its newline");
+# EXIT with its " (777ns)" suffix (8 bytes) after "[12345] [EXIT] " (15): a
+# 232-byte name is exactly 255 content bytes and fits whole.
+assert_eq(_sk_fmt_span(&nl_buf, 256, 12345, "EXIT", 4, &nl_msg, 232, 777), 256, "EXIT at cap - 1 fits whole");
+assert_eq(load8(&nl_buf + 254), 41, "its suffix's ')' is intact");
+assert_eq(load8(&nl_buf + 255), 10, "then the newline");
+assert_eq(_sk_fmt_span(&nl_buf, 256, 12345, "EXIT", 4, &nl_msg, 300, 777), 256, "an over-long EXIT is cut to cap");
+assert_eq(load8(&nl_buf + 254), 46, "EXIT cut is marked");
+assert_eq(load8(&nl_buf + 255), 10, "EXIT keeps its newline");
+
+# sakshi_ring_decode_event formats into the CALLER's dst_cap, so a small dst hits
+# the same cut sooner. The forged INFO event above, "[123456789] [INFO] PWND",
+# is 23 bytes plus the newline.
+store8(&forged + 8, 3);
+var nl_dst[32];
+var nl_dlen = 0;
+sakshi_ring_decode_event(&forged, 16, &nl_dst, 24, &nl_dlen);
+assert_eq(nl_dlen, 24, "decode into exactly the line's size: whole");
+assert_eq(load8(&nl_dst + 22), 68, "the message's last byte");
+assert_eq(load8(&nl_dst + 23), 10, "then the newline");
+assert_eq(sakshi_ring_decode_event(&forged, 16, &nl_dst, 23, &nl_dlen), 16, "a short dst still consumes the event");
+assert_eq(nl_dlen, 23, "one byte short: cut to dst_cap");
+assert_eq(load8(&nl_dst + 21), 46, "decode cut is marked");
+assert_eq(load8(&nl_dst + 22), 10, "decode keeps its newline");
+sakshi_ring_decode_event(&forged, 16, &nl_dst, 2, &nl_dlen);
+assert_eq(nl_dlen, 2, "a 2-byte dst: no room for a marker");
+assert_eq(load8(&nl_dst + 1), 10, "but the newline is still there");
+sakshi_ring_decode_event(&forged, 16, &nl_dst, 0, &nl_dlen);
+assert_eq(nl_dlen, 0, "a 0-byte dst gets nothing");
+
+# ================================================================
 # Atomic ring buffer (v2.3.0) — MPSC, lock-free reservation writer
 # ================================================================
 test_group("atomic ring write");
@@ -363,6 +434,104 @@ for (var si = 0; si < 16; si = si + 1) {
     sakshi_span_exit();
 }
 assert_eq(sakshi_span_depth(), 0, "depth back to 0");
+
+# ================================================================
+# Level-gated spans (2.6.0)
+# ================================================================
+test_group("level-gated spans: filtered out, nothing is emitted");
+
+# Issue 2026-11-11-span-enter-has-no-level-check: its repro, ten level-less spans
+# at SK_ERROR into the ring buffer, emitted 20 events. In _at form it emits none.
+sakshi_output_buffer();
+sakshi_set_level(SK_ERROR);
+sakshi_ring_clear();
+var sa_ret = 0;
+for (var sa = 0; sa < 10; sa = sa + 1) {
+    sa_ret = sa_ret + sakshi_span_enter_at(SK_DEBUG, "ideal_gas_volume", 16);
+    sa_ret = sa_ret + sakshi_span_exit_at(SK_DEBUG);
+}
+assert_eq(sakshi_ring_event_count(), 0, "10 filtered-out DEBUG spans emit nothing");
+assert_eq(sa_ret, 0, "and every enter and exit returned 0");
+assert_eq(sakshi_span_depth(), 0, "the stack never moved");
+
+# The level-less pair keeps its meaning: always on.
+sakshi_span_enter("plain", 5);
+sakshi_span_exit();
+assert_eq(sakshi_ring_event_count(), 2, "a level-less span still emits ENTER and EXIT at SK_ERROR");
+
+test_group("level-gated spans: let through, exactly a plain span");
+sakshi_ring_clear();
+sakshi_set_level(SK_DEBUG);
+assert_eq(sakshi_span_enter_at(SK_DEBUG, "dbg", 3), 0, "a passing span is pushed");
+assert_eq(sakshi_span_depth(), 1, "depth 1");
+assert_gte(sakshi_span_exit_at(SK_DEBUG), 0, "its exit returns the elapsed ns");
+assert_eq(sakshi_span_depth(), 0, "depth 0");
+assert_eq(sakshi_ring_event_count(), 2, "ENTER and EXIT emitted");
+assert_eq(sakshi_span_enter_at(SK_FATAL, "f", 1), 0, "a more severe level passes too");
+sakshi_span_exit_at(SK_FATAL);
+assert_eq(sakshi_ring_event_count(), 4, "and emits its pair");
+
+test_group("level-gated spans: the level changes while one is open");
+
+# Skipped at INFO, exited after a switch to DEBUG: re-testing the level at exit
+# would pop the parent.
+sakshi_set_level(SK_INFO);
+sakshi_span_enter("parent", 6);
+sakshi_span_enter_at(SK_DEBUG, "child", 5);
+assert_eq(sakshi_span_depth(), 1, "the DEBUG child is skipped at INFO");
+sakshi_set_level(SK_DEBUG);
+assert_eq(sakshi_span_exit_at(SK_DEBUG), 0, "its exit pops nothing, though DEBUG now passes");
+assert_eq(sakshi_span_depth(), 1, "the parent is still open");
+sakshi_span_exit();
+assert_eq(sakshi_span_depth(), 0, "and closes normally");
+
+# Pushed at DEBUG, exited after a switch to INFO: re-testing the level at exit
+# would leave its slot taken for good.
+sakshi_ring_clear();
+sakshi_span_enter_at(SK_DEBUG, "outer", 5);
+assert_eq(sakshi_span_depth(), 1, "pushed at DEBUG");
+sakshi_set_level(SK_INFO);
+sakshi_span_enter_at(SK_DEBUG, "inner", 5);
+assert_eq(sakshi_span_depth(), 1, "an inner DEBUG span is skipped at INFO");
+assert_eq(sakshi_span_exit_at(SK_DEBUG), 0, "the inner exit consumes the skip");
+assert_eq(sakshi_span_depth(), 1, "and leaves the outer span open");
+sakshi_span_exit_at(SK_DEBUG);
+assert_eq(sakshi_span_depth(), 0, "the outer exit pops it, though DEBUG is now filtered");
+assert_eq(sakshi_ring_event_count(), 2, "its ENTER and its EXIT both reached the output");
+
+test_group("level-gated spans: a full stack");
+
+# A refused sakshi_span_enter leaves its exit to pop the span below it (the
+# 2.4.11 overflow group above). A refused _at span is recorded instead.
+for (var sf = 0; sf < 16; sf = sf + 1) { sakshi_span_enter("fill", 4); }
+var sa_full = sakshi_span_enter_at(SK_INFO, "over", 4);
+assert(sa_full != 0, "a refused _at span reports the drop");
+assert_eq(sakshi_span_depth(), 16, "nothing was pushed");
+assert_eq(sakshi_span_exit_at(SK_INFO), 0, "its exit pops nothing");
+assert_eq(sakshi_span_depth(), 16, "the 16th span is still open");
+for (var sf = 0; sf < 16; sf = sf + 1) { sakshi_span_exit(); }
+assert_eq(sakshi_span_depth(), 0, "unwound");
+
+test_group("level-gated spans: a skip does not outlive its parent");
+
+# Misuse: a skipped _at span left open inside a span that is then popped. The pop
+# clears the count, so the next span pushed at that depth starts clean.
+sakshi_span_enter("p", 1);
+sakshi_span_enter_at(SK_TRACE, "left open", 9);
+assert_eq(load64(&_sk_span_skipped + 8), 1, "one skip recorded at depth 1");
+sakshi_span_exit();
+assert_eq(load64(&_sk_span_skipped + 8), 0, "popping its parent clears it");
+sakshi_span_enter("q", 1);
+sakshi_span_enter_at(SK_INFO, "r", 1);
+assert_eq(sakshi_span_depth(), 2, "a passing span pushes at the cleared depth");
+sakshi_span_exit_at(SK_INFO);
+assert_eq(sakshi_span_depth(), 1, "and its exit pops it, not a stale skip");
+sakshi_span_exit();
+assert_eq(sakshi_span_depth(), 0, "unwound");
+
+sakshi_set_level(SK_INFO);
+sakshi_ring_clear();
+sakshi_set_output(SK_OUT_STDERR);
 
 # ================================================================
 # Output fd redirect
@@ -593,6 +762,7 @@ test_group("clock: cycle counter");
 assert_gt(_sk_tsc_freq_hz, 500000000, "freq > 500 MHz");
 assert_lt(_sk_tsc_freq_hz, 10000000000, "freq < 10 GHz");
 assert_gt(_sk_tsc_scale, 0, "Q32 scale set");
+assert_eq(sakshi_clock_init(), SK_CLOCK_COUNTER, "sakshi_clock_init names the counter");
 
 # Tick reads must be monotonic across a tight loop.
 var prev_ticks = _sk_now_ticks();
@@ -722,6 +892,7 @@ assert_eq(_sk_tsc_freq_hz, 0, "cx: no counter frequency");
 assert_eq(_sk_tsc_scale, 0, "cx: no scale installed");
 assert_eq(sakshi_clock_recalibrate(), 0, "cx: recalibrate finds no counter, returns 0");
 assert_eq(_sk_tsc_scale, 0, "cx: still no scale after recalibrate");
+assert_eq(sakshi_clock_init(), SK_CLOCK_REFERENCE, "cx: sakshi_clock_init names the reference clock");
 var cx0 = _sk_now_ns();
 var cxref = _sk_clock_now_ns_raw();
 var cx1 = _sk_now_ns();
@@ -755,6 +926,9 @@ var fb1 = _sk_now_ns();
 assert(fb1 >= fb0, "fallback ts monotonic");
 assert_eq(_sk_tsc_scale, 0, "fallback did not silently recalibrate");
 assert_eq(_sk_clock_init_done, 1, "init not re-entered while marked done");
+# 2.6.0: sakshi_clock_init reports this state rather than re-running the setup.
+assert_eq(sakshi_clock_init(), SK_CLOCK_REFERENCE, "sakshi_clock_init names the reference clock");
+assert_eq(_sk_tsc_scale, 0, "and did not recalibrate to get there");
 
 # Restore the calibrated clock for anything that runs after this group.
 _sk_tsc_scale = saved_scale;
