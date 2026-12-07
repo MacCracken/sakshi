@@ -60,13 +60,16 @@ fn sakshi_output_file(path): i64 {
     return fd;
 }
 
-# Close the file output target, revert to stderr
+# Close the file output target. If it is the active target, output reverts to
+# stderr; otherwise the active target is kept (2.7.0: until then any close
+# selected stderr, so closing the log file while the ring was active sent every
+# later event to stderr).
 fn sakshi_output_file_close(): i64 {
     if (_sk_file_fd >= 0) {
         syscall(_SK_SYS_CLOSE, _sk_file_fd);
         _sk_file_fd = 0 - 1;
     }
-    _sk_output_target = SK_OUT_STDERR;
+    if (_sk_output_target == SK_OUT_FILE) { _sk_output_target = SK_OUT_STDERR; }
     return 0;
 }
 
@@ -493,13 +496,14 @@ fn sakshi_output_udp(ip, port): i64 {
     #endif
 }
 
-# Close UDP socket, revert to stderr
+# Close the UDP socket. If UDP is the active target, output reverts to stderr;
+# otherwise the active target is kept (2.7.0, as sakshi_output_file_close).
 fn sakshi_output_udp_close(): i64 {
     if (_sk_udp_fd >= 0) {
         syscall(_SK_SYS_CLOSE, _sk_udp_fd);
         _sk_udp_fd = 0 - 1;
     }
-    _sk_output_target = SK_OUT_STDERR;
+    if (_sk_output_target == SK_OUT_UDP) { _sk_output_target = SK_OUT_STDERR; }
     return 0;
 }
 
@@ -626,10 +630,11 @@ fn sakshi_set_emit_hook(fp): i64 {
     return 0;
 }
 
-# Uninstall the subscriber and revert output to stderr.
+# Uninstall the subscriber. If the hook is the active target, output reverts to
+# stderr; otherwise the active target is kept (2.7.0, as sakshi_output_file_close).
 fn sakshi_clear_emit_hook(): i64 {
     _sk_emit_hook = 0;
-    _sk_output_target = SK_OUT_STDERR;
+    if (_sk_output_target == SK_OUT_HOOK) { _sk_output_target = SK_OUT_STDERR; }
     return 0;
 }
 
