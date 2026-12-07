@@ -5,6 +5,70 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.2] - Unreleased
+
+### Changed — CI
+
+- **The actions moved to their Node 24 majors:** `actions/checkout` v4 → v7, `actions/upload-artifact` v4 → v7,
+  and in release.yml `actions/download-artifact` v4 → v8 and `softprops/action-gh-release` v2 → v3. The v4 / v2
+  lines target Node 20, which GitHub's runners deprecate; every job of 2.6.1's CI and release runs carried that
+  warning. No input the workflows pass changed meaning across these majors. download-artifact v8 now fails on a
+  digest mismatch instead of warning.
+- **Each third-party action is pinned to a full commit SHA**, with its release in a comment beside it: checkout
+  v7.0.1, upload-artifact v7.0.2, download-artifact v8.0.2, action-gh-release v3.0.5. A tag can be moved after the
+  fact and a SHA cannot. The cyrius installer was already fetched from the pinned cyrius tag (SK-2026-12-22). Each SHA
+  was resolved from its release tag through the GitHub API, and is the same commit the floating major points to.
+- **One composite action installs the toolchain** (`.github/actions/install-cyrius/action.yml`). The same step had
+  been pasted into five jobs, four in ci.yml and one in release.yml, so a change to it had to be made five times. It
+  runs the same commands.
+- **Row floors on every run lane.** A test file fenced off a target prints `0 passed, 0 failed` and passes, and only
+  cx held `sakshi.tcyr` to a minimum, at 2.6.0's 226 rows. So a fence that swallowed the suite on aarch64, PE or
+  qemu64 would have passed there. `scripts/check.sh` now holds it to 2.6.1's counts on each lane: 371 (aarch64), 354
+  (qemu64), 309 (PE), 294 (cx). The four lanes pass at exactly those counts, and a floor one above the count fails.
+- A stale comment on the fuzz step said no harness had landed; `fuzz/` has held two since 2.6.1.
+
+Not run on GitHub yet. The workflow files parse, every `uses:` is a full SHA or a local action that exists, and each
+job checks out before it uses the local action. release.yml's changes run only on the next tag.
+
+### Fixed — CHANGELOG history
+
+Each git tag now has a section, checked tag by tag against `git tag`:
+- Removed an empty `## [Unreleased]` heading that sat after 0.5.0, at the end of the file.
+- 2.4.10 said "2.4.9 was committed but never tagged". 2.4.9 was tagged and released on 2026-08-09. Its notes stay
+  folded into 2.4.10, which re-measured its benchmarks, and a 2.4.9 section points there.
+- 2.2.10 was tagged with an undated heading, which the next bump stripped. A 2.2.10 section points to 2.2.11, which
+  holds its notes.
+- 0.8.1's notes had lost their heading and sat under 0.8.2. The heading is back.
+- 2.3.2 and 0.8.2 were never tagged; their sections now say which release first shipped them (2.4.0, 0.9.0).
+- 0.8.0, 0.7.0 and 0.5.0 are dated from their tags.
+
+### Documentation
+
+- **Roadmap:** reorganised after 2.6.1. 2.6.2 batches the patch-sized items (CI pinning and dedup, row floors on
+  every run lane, two documented limits, the Windows and Mac hardware runs, and the cyrius / vani / yukti
+  coordination). The old 2.7.0 is split in two: 2.7.0 is the output-changing hardening the 2.6.1 audit deferred,
+  and `sakshi_log_err` / `sakshi_log_fields` move to 2.8.0. Per-module levels move to 2.9.0, and the chrome trace's
+  off-Linux pid/tid, fork handling and macOS UDP to 2.10.0. The cyrius blockers now say which are filed upstream.
+- **CONTRIBUTING:** the list of what `sh scripts/check.sh` runs was missing six of its thirteen gates, and the
+  cross-target lanes.
+- **README and `src/lib.cyr` constraints: two limits the 2.6.1 audit left unfixed** (its check 8), documented
+  nowhere a consumer reads until now:
+  - **fork with an open chrome trace.** The child's records carry the parent's pid, which is read once at open, and a
+    close in the child writes `]` mid-file. Fixing it changes the trace's output, so it is on the roadmap for 2.10.0.
+  - **A process started with fd 2 closed** hands fd 2 to its first open file, and the default target then logs into
+    that file. libc reopens fds 0-2 for set-id programs; the cyrius runtime does not.
+- **Filed upstream** (issue files only; no code in another repo changed). Each was reproduced on cyrius 6.7.18 and
+  checked against the target repo's open and archived issues, roadmaps and CHANGELOG for an existing filing:
+  - cyrius: DCE roots an `&fn` taken in a dead fn; DCE keeps a global only dead fns use; zero-initialised globals
+    are written into the file; frame-trim keeps dead callee-saved saves; `-D NAME=VALUE` and a bare `-D NAME` are
+    silent; no acquire load; the runtime does not reopen closed fds 0-2.
+  - vani: replace its two sakshi privates with `sakshi_clock_init()`.
+  - yukti: drop the clock guard that writes `_sk_clock_init_done`.
+
+  The roadmap's "Blocked on cyrius" list names each issue file.
+- **`scripts/check.sh`'s static-data budget** reads what binutils' `size` calls bss. The comment now says cyrius
+  writes those bytes into the file, so the budget bounds file size too.
+
 ## [2.6.1] - 2026-12-07
 
 Patch release: a P(-1) pass over all of sakshi, covering audit, hardening, optimisation and repairs. Nine reviewers
@@ -1868,9 +1932,9 @@ accounting produces 3 failures.
 
 ## [2.4.10] - 2026-08-09
 
-> 2.4.9 was committed but never tagged. It is folded in here rather than
-> released, because its benchmark numbers were measured against a stale
-> toolchain — see *Performance*.
+> This section also holds 2.4.9's notes (the two `sakshi_log_kv` fixes below),
+> re-measured: 2.4.9's benchmark numbers were taken against a stale toolchain —
+> see *Performance*.
 
 ### Changed — toolchain pinned to cyrius 6.5.15, and `vec` declared
 
@@ -1962,6 +2026,10 @@ nothing else, which is exactly `hook_emit`'s cost.
 payload measured on the old 6.5.0 pin. Both halves were wrong: the payload was
 too small to exercise the composing loop, and the toolchain was not the one this
 ships against. Re-measured after the pin bump.
+
+## [2.4.9] - 2026-08-09
+
+Tagged and released the same day as 2.4.10. Its notes, with corrected benchmark numbers, are under [2.4.10].
 
 ## [2.4.8] - 2026-08-05
 
@@ -2171,6 +2239,8 @@ behavior byte-identical.
 
 ## [2.3.2] - 2026-06-17
 
+Never tagged: this fix first shipped in 2.4.0.
+
 ### Fixed
 
 - **File-output log open now uses the correct `open` flags on macOS.**
@@ -2283,6 +2353,11 @@ behavior byte-identical.
   green on 6.2.1: `cyrius deps` resolves cleanly, full `.tcyr` suite 57/57,
   bench 2/2.
 - `dist/sakshi.cyr` regenerated via `scripts/bundle.sh` at v2.2.11.
+
+## [2.2.10] - 2026-06-09
+
+Tagged with an undated heading, which the next bump stripped. Its notes (the single-path clock, and the cyrius
+6.1.17 floor) are under [2.2.11].
 
 ## [2.2.9] - 2026-06-09
 
@@ -2723,16 +2798,19 @@ Flat patra-style refactor. **Breaking** — the hand-maintained `sakshi.cyr` (sl
 
 ## [0.8.2] - 2026-04-09
 
+Never tagged: this change first shipped in 0.9.0.
+
 ### Changed
 - Cyrius toolchain pinned to v3.2.5 (cc3 compiler, minimum version)
 
+## [0.8.1] - 2026-04-09
 
 ### Fixed
 
 - Formatting fixes to distribution lib files
 
 
-## [0.8.0]
+## [0.8.0] - 2026-04-09
 
 ### Changed
 
@@ -2742,7 +2820,7 @@ Flat patra-style refactor. **Breaking** — the hand-maintained `sakshi.cyr` (sl
 - **`_sk_level_str` helper** — centralized level-to-string mapping (full profile + modular src) using `match`, covers log levels + span actions
 
 
-## [0.7.0]
+## [0.7.0] - 2026-04-08
 
 ### Added
 
@@ -2756,7 +2834,7 @@ Flat patra-style refactor. **Breaking** — the hand-maintained `sakshi.cyr` (sl
 - CI pinned to Cyrius 2.2.0
 
 
-## [0.5.0]
+## [0.5.0] - 2026-04-08
 
 ### Added
 
@@ -2790,5 +2868,3 @@ Flat patra-style refactor. **Breaking** — the hand-maintained `sakshi.cyr` (sl
 - **lib.cyr** — single-include public API with auto-init
 - **sakshi.toml** — default config file with documented options
 - Test program: `programs/test_sakshi.cyr`
-
-## [Unreleased]

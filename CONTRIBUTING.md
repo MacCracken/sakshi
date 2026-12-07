@@ -10,8 +10,11 @@ Thank you for your interest in contributing to Sakshi.
 2. Clone this repository and run `cyrius deps` (it vendors the stdlib leaves into
    `lib/`, hash-locked by the committed `cyrius.lock`).
 3. `sh scripts/test.sh` runs the test suite plus the raw-include check of the bundle.
-4. `sh scripts/check.sh` runs the rest of CI's build-job gates locally: the lock, lint,
-   `fmt --check`, `doc --check`, `distlib --check`, the DCE smoke and the trace's JSON.
+4. `sh scripts/check.sh` runs CI's gates locally: the lock, lint, `fmt --check`,
+   `doc --check`, the API snapshot, `distlib --check`, the DCE smoke, the tests, the
+   trace's JSON, fuzz, the compile-only targets, the security scan and the Provides
+   block. `sh scripts/check.sh aarch64 qemu64 win cx` adds the cross-target lanes
+   (they need qemu-user, wine and cxvm).
 5. After editing `src/`, run `cyrius distlib` and commit `dist/` with it; CI fails on a
    stale bundle.
 

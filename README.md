@@ -134,6 +134,15 @@ Constraints the bundle carries (the same as `src/lib.cyr`):
   events it raises itself are written to stderr, not handed back to it. Once
   the program has started a thread, every event goes to the hook as before
   2.6.1, so a hook that logs must guard itself.
+- A chrome trace open across a `fork` is shared with the child. The child's
+  records carry the parent's pid (read once, when the trace opens), and a close
+  in the child writes the closing `]` while the parent's records still follow
+  it. Close the trace before forking, or do not log to it from the child.
+- The default target is fd 2. A process started with fd 2 closed hands fd 2 to
+  the first file it opens, and its log lines then go into that file. The cyrius
+  runtime does not reopen fds 0-2 at start, as libc does for set-id programs.
+  A program that can be started that way should open `/dev/null` onto a closed
+  fd 0-2 before it opens anything, or select another target first.
 - UDP output is unencrypted and unauthenticated.
 - Monotonic timestamps overflow i64 after ~292 years of uptime.
 - Zero heap allocation.

@@ -1,0 +1,31 @@
+name: Install the pinned Cyrius toolchain
+description: >-
+  Installs the cyrius version that cyrius.cyml's [package] cyrius pin names,
+  using the installer from that cyrius tag, and puts it on PATH. Run it after
+  actions/checkout, from the repository root.
+
+# One copy of the install that the CI lanes and the release build share
+# (2.6.2). Until then the same step was pasted into five jobs, four in ci.yml
+# and one in release.yml, so a change to it had to be made five times.
+#
+# The pin is the single source of truth for the toolchain version (CLAUDE.md
+# § Scaffolding): no version is hardcoded in any workflow. The installer is
+# fetched from the pinned tag (until 2.6.1, from cyrius's main) and downloaded
+# whole before it runs. It lays out $HOME/.cyrius/{bin,lib}, including the
+# cycc_aarch64 / cycc_win / cycc_cx cross-backends and cxvm. An empty pin, or
+# a tag that does not exist, fails here.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Cyrius toolchain
+      shell: bash
+      run: |
+        set -eo pipefail
+        CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
+        [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
+        echo "Installing Cyrius $CYRIUS_VERSION"
+        curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
+          "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
+        CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
+        echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"

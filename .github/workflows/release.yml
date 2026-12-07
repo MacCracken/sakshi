@@ -23,7 +23,7 @@ jobs:
     needs: [ci]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -62,21 +62,8 @@ jobs:
           echo "Version verified: $TAG_VERSION"
 
       - name: Install Cyrius toolchain
-        run: |
-          set -eo pipefail
-          # The cyrius.cyml `[package].cyrius` pin is the single source of
-          # truth for the toolchain version (CLAUDE.md § Scaffolding) — no
-          # version is hardcoded in this YAML. The installer is fetched from
-          # that tag (until 2.6.1, from cyrius's main) and downloaded whole
-          # before it runs; it lays out $HOME/.cyrius/{bin,lib}. An empty pin or
-          # a tag that does not exist fails here.
-          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
-          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
-            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
-          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+        # The cyrius.cyml pin, from that tag's installer (.github/actions/install-cyrius).
+        uses: ./.github/actions/install-cyrius
 
       - name: Build (DCE) + smoke
         run: |
@@ -119,7 +106,7 @@ jobs:
         # sat in this list until 2.6.1 rooted it at /: the archive and
         # SHA256SUMS then downloaded under home/runner/work/..., not at the
         # workspace root where the release job's `files:` patterns look.
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-artifacts
           path: |
@@ -136,12 +123,12 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-artifacts
 
@@ -156,7 +143,7 @@ jobs:
           fi
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: "sakshi ${{ github.ref_name }}"
           body_path: /tmp/release-body.md

@@ -51,6 +51,12 @@
 #     guard holds while the program is single-threaded (output.cyr).
 #   - Text lines are at most 256 bytes; a longer one is cut and ends in "..."
 #     and a newline.
+#   - A chrome trace open across fork is shared with the child: the child's
+#     records carry the parent's pid (read at open), and a close in the child
+#     writes "]" mid-file. Close the trace before forking.
+#   - The default target is fd 2. A process started with fd 2 closed gives
+#     fd 2 to the first file it opens, and logs into it; the cyrius runtime
+#     does not reopen fds 0-2 at start.
 #   - Zero heap allocation.
 #   - UDP output is unencrypted and unauthenticated. Do not send sensitive
 #     data over UDP without an application-layer security wrapper.

@@ -39,11 +39,21 @@ ALL_GATES="$DEFAULT_GATES bench aarch64 qemu64 win cx"
 # instead of 8-byte slots; the DCE smoke measured 11,728 B of bss at 2.6.0, of
 # which about 2.4 KB is the prepended stdlib's. Raise this deliberately, with
 # the reason in the CHANGELOG, when a release adds a buffer.
+# "bss" is what binutils' `size` calls it, because cyrius's section table marks
+# the var area NOBITS. cyrius 6.7.18 writes those bytes, zeros included, into
+# the file (cyrius issue 2026-12-07-zero-initialised-globals-are-written-into-
+# the-file), so this budget bounds file size too.
 SMOKE_BSS_BUDGET=16384
 
-# sakshi.tcyr runs at least this many rows on cx (226 at 2.6.0), so a fence that
-# swallows the suite there cannot pass.
-CX_SAKSHI_ROWS=226
+# sakshi.tcyr runs at least this many rows on each run lane: 2.6.1's counts. A
+# unit fenced off a target prints "0 passed, 0 failed" and passes suite(), so
+# without a floor a fence that swallowed the suite on one target would pass
+# there. Until 2.6.2 only cx had one (226, 2.6.0's count). Lower a floor
+# deliberately, with the reason in the CHANGELOG, when a release removes rows.
+ROWS_AARCH64=371
+ROWS_QEMU64=354
+ROWS_WIN=309
+ROWS_CX=294
 
 # The syscalls src/ may make, by their _SK_SYS_ names. A new syscall in a
 # logging library is a security-relevant change (CLAUDE.md, work loop step 5),
@@ -440,7 +450,8 @@ run_on() {
 #
 # A unit passes when its build does not warn on src/, it exits 0, and its last
 # line reads "N passed, 0 failed". A file whose body is fenced off the target
-# prints "0 passed, 0 failed (0 total)" and passes. raw_include.tcyr is built
+# prints "0 passed, 0 failed (0 total)" and passes; rows_floor then holds
+# sakshi.tcyr to a minimum row count per lane. raw_include.tcyr is built
 # with --no-deps (nothing prepended: what a raw `include "dist/sakshi.cyr"`
 # consumer gets); it prints nothing, and its exit status is its failure count.
 # Every unit runs even after one fails, and each failure is named.
@@ -494,12 +505,24 @@ suite() {
     echo "$s_target: all $s_units units pass"
 }
 
+# rows_floor TARGET FLOOR: the last line of sakshi.tcyr's run on TARGET counts
+# at least FLOOR passed rows. Run after suite TARGET.
+rows_floor() {
+    r_rows=$(tail -n 1 "build/$1/sakshi.out" | sed -n 's/^\([0-9][0-9]*\) passed.*/\1/p')
+    echo "sakshi.tcyr on $1: ${r_rows:-no} rows (floor $2)"
+    if [ -z "$r_rows" ] || [ "$r_rows" -lt "$2" ]; then
+        err "sakshi.tcyr ran only ${r_rows:-0} rows on $1 (floor $2)"
+        exit 1
+    fi
+}
+
 gate_aarch64() {
     need_cyrius
     if [ -z "${QEMU_AARCH64:-}" ]; then
         QEMU_AARCH64=$(qemu_bin aarch64) || { err "no qemu-aarch64-static or qemu-aarch64 on PATH (or set QEMU_AARCH64)"; exit 1; }
     fi
     suite aarch64
+    rows_floor aarch64 "$ROWS_AARCH64"
 }
 
 gate_qemu64() {
@@ -510,6 +533,7 @@ gate_qemu64() {
     # The qemu64 CPU model clears CPUID 0x80000007 EDX bit 8 (invariant TSC),
     # so every unit runs on the reference clock, a host 2.6.0 made supported.
     suite qemu64
+    rows_floor qemu64 "$ROWS_QEMU64"
     if ! grep -q "the reference clock: nothing to calibrate" build/qemu64/clock_init.out; then
         err "clock_init.tcyr did not take its reference-clock branch under -cpu qemu64"
         exit 1
@@ -529,6 +553,7 @@ gate_win() {
     export WINEDEBUG WINEDLLOVERRIDES WINEDBG_NOCRASHDLG WINEARCH WINEPREFIX
     unset DISPLAY WAYLAND_DISPLAY
     suite win
+    rows_floor win "$ROWS_WIN"
 }
 
 gate_cx() {
@@ -537,12 +562,7 @@ gate_cx() {
     # The cx driver reads no manifest, so nothing is prepended: each test's own
     # includes are what it gets.
     suite cx
-    cx_rows=$(tail -n 1 build/cx/sakshi.out | sed -n 's/^\([0-9][0-9]*\) passed.*/\1/p')
-    echo "sakshi.tcyr on cxvm: ${cx_rows:-no} rows (floor $CX_SAKSHI_ROWS)"
-    if [ -z "$cx_rows" ] || [ "$cx_rows" -lt "$CX_SAKSHI_ROWS" ]; then
-        err "sakshi.tcyr ran only ${cx_rows:-0} rows on cxvm (floor $CX_SAKSHI_ROWS)"
-        exit 1
-    fi
+    rows_floor cx "$ROWS_CX"
 }
 
 usage() {

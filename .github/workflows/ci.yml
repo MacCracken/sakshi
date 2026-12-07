@@ -22,32 +22,27 @@ concurrency:
 # and a local run cannot drift apart. What stays inline is what needs a CI
 # machine: installing the toolchain and the runners, and the checks that need
 # a clean checkout.
+#
+# Third-party actions are pinned to a full commit SHA, with the release it
+# was in the comment beside it (2.6.2): a tag can be moved, a SHA cannot, as
+# the installer is fetched from the cyrius tag and not a branch. To update
+# one, resolve the new release tag to its commit and change both together.
+# They are on their Node 24 majors since 2.6.2 (checkout v7, upload-artifact
+# v7; release.yml adds download-artifact v8 and action-gh-release v3). The
+# v4 / v2 lines target Node 20, which the runners deprecate: every job
+# carried that warning through 2.6.1.
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Cyrius toolchain
-        run: |
-          set -eo pipefail
-          # The cyrius.cyml `[package].cyrius` pin is the single source of
-          # truth for the toolchain version (CLAUDE.md § Scaffolding) — no
-          # version is hardcoded in this YAML. The installer is fetched from
-          # that tag (until 2.6.1, from cyrius's main) and downloaded whole
-          # before it runs. It lays out $HOME/.cyrius/{bin,lib}, including the
-          # cycc_aarch64 / cycc_win / cycc_cx cross-backends. An empty pin or a
-          # tag that does not exist fails here.
-          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
-          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
-            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
-          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+        # The cyrius.cyml pin, from that tag's installer (.github/actions/install-cyrius).
+        uses: ./.github/actions/install-cyrius
 
       - name: Verify toolchain
         run: cyrius --version
@@ -152,7 +147,7 @@ jobs:
       - name: Fuzz
         # Every *.fcyr harness (`cyrius fuzz` walks fuzz/ and tests/), run as
         # consumers build it and again under --poison, the allocator poison
-        # mode. Until the first harness lands this prints that there is none:
+        # mode. With no harness the gate prints that there is none, because
         # `cyrius fuzz` itself fails on an empty corpus.
         run: sh scripts/check.sh fuzz
 
@@ -173,7 +168,7 @@ jobs:
         run: sh scripts/check.sh bench
 
       - name: Upload the bench CSV
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench
           path: |
@@ -190,22 +185,13 @@ jobs:
     # clean and the static ELF runs under qemu.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Cyrius toolchain
-        run: |
-          set -eo pipefail
-          # Pin-driven install from the pinned tag's installer (see the build
-          # job); lays out $HOME/.cyrius/{bin,lib} including cycc_aarch64.
-          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
-          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
-            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
-          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+        # The cyrius.cyml pin, from that tag's installer (.github/actions/install-cyrius).
+        uses: ./.github/actions/install-cyrius
 
       - name: Verify cycc_aarch64 present
         run: |
@@ -280,8 +266,10 @@ jobs:
         # aarch64 gettid still printed 'sakshi smoke ok' here. Every
         # tests/tcyr/*.tcyr, found by glob, is built --aarch64 and run; a unit
         # fails on a build that warns on src/, a non-zero exit, or a last line
-        # that is not "N passed, 0 failed" (a file fenced off aarch64 prints
-        # "0 passed, 0 failed" and passes). raw_include.tcyr is built --no-deps.
+        # that is not "N passed, 0 failed". A file fenced off aarch64 prints
+        # "0 passed, 0 failed" and passes, so sakshi.tcyr is also held to a row
+        # floor on every lane (2.6.2; ROWS_* in scripts/check.sh). raw_include.tcyr
+        # is built --no-deps.
         run: sh scripts/check.sh aarch64
 
       - name: x86_64 without an invariant TSC (qemu64) — every tests/tcyr file
@@ -317,23 +305,13 @@ jobs:
       WINEPREFIX: ${{ github.workspace }}/.winepfx
       WINEARCH: win64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Cyrius toolchain
-        run: |
-          set -eo pipefail
-          # Pin-driven install from the pinned tag's installer (see the build
-          # job); lays out $HOME/.cyrius/{bin,lib} including the cycc_win PE
-          # backend.
-          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
-          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
-            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
-          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+        # The cyrius.cyml pin, from that tag's installer (.github/actions/install-cyrius).
+        uses: ./.github/actions/install-cyrius
 
       - name: Verify cycc_win present
         run: |
@@ -421,22 +399,13 @@ jobs:
     # 2026-10-11-sakshi-fold-has-no-cx-arm).
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Install Cyrius toolchain
-        run: |
-          set -eo pipefail
-          # Pin-driven install from the pinned tag's installer (see the build
-          # job). Mirrors the other lanes.
-          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
-          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
-          echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
-            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
-          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
-          echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
+        # The cyrius.cyml pin, from that tag's installer (.github/actions/install-cyrius).
+        uses: ./.github/actions/install-cyrius
 
       - name: Resolve dependencies
         run: cyrius deps
@@ -486,16 +455,16 @@ jobs:
         # skipped a new file), same rules as the qemu-aarch64 step.
         # sakshi.tcyr fences its three cycle-counter groups off cx and runs a cx
         # clock group and the UDP refusal instead: 149 rows in 2.5.9, 226 in
-        # 2.6.0, the floor scripts/check.sh holds it to, so a fence that
-        # swallows the suite cannot pass. clock_init.tcyr takes its
-        # reference-clock branch on cx.
+        # 2.6.0, 294 in 2.6.1, the floor scripts/check.sh holds it to (ROWS_CX),
+        # so a fence that swallows the suite cannot pass. clock_init.tcyr takes
+        # its reference-clock branch on cx.
         run: sh scripts/check.sh cx
 
   security:
     name: Security Scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -517,7 +486,7 @@ jobs:
     name: Documentation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
