@@ -227,9 +227,22 @@ jobs:
           fi
 
       - name: Install qemu-user (aarch64 runner)
+        # Ubuntu 26.04 (ubuntu-latest since 2026-12) made qemu-user-static a
+        # virtual package, provided by qemu-user-binfmt, and apt refuses to pick
+        # a provider ("has no installation candidate"). 24.04 still ships it. So
+        # try it, fall back to qemu-user-binfmt (which pulls in qemu-user), and
+        # find each binary under its -static name or its plain one, whichever
+        # the install laid out. The run steps use $QEMU_AARCH64 / $QEMU_X86_64.
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-user-static
+          sudo apt-get install -y --no-install-recommends qemu-user-static \
+            || sudo apt-get install -y --no-install-recommends qemu-user-binfmt
+          for arch in aarch64 x86_64; do
+            bin=$(command -v "qemu-$arch-static" || command -v "qemu-$arch" || true)
+            [ -n "$bin" ] || { echo "::error::no qemu-$arch-static or qemu-$arch after the install"; exit 1; }
+            echo "qemu-$arch: $bin"
+            echo "QEMU_$(echo "$arch" | tr a-z A-Z)=$bin" >> "$GITHUB_ENV"
+          done
 
       - name: Resolve dependencies
         run: cyrius deps
@@ -251,7 +264,7 @@ jobs:
           # run and emit. Pre-6.1.16 this crashed (exit 127) on the unresolved
           # stdlib vec_get/vec_len path; this step is what proves it's fixed and
           # guards against a regression. Mirrors the build-windows/wine assert.
-          out=$(qemu-aarch64-static build/sakshi-smoke-aarch64 2>&1 || true)
+          out=$("$QEMU_AARCH64" build/sakshi-smoke-aarch64 2>&1 || true)
           echo "----- aarch64 binary output -----"
           echo "$out"
           echo "---------------------------------"
@@ -271,7 +284,7 @@ jobs:
         run: |
           mkdir -p build
           cyrius build tests/tcyr/clock_init.tcyr build/clock_init
-          rc=0; out=$(qemu-x86_64-static -cpu qemu64 build/clock_init 2>&1) || rc=$?
+          rc=0; out=$("$QEMU_X86_64" -cpu qemu64 build/clock_init 2>&1) || rc=$?
           echo "$out"
           [ "$rc" = 0 ] || { echo "::error::clock_init.tcyr exited $rc under -cpu qemu64"; exit 1; }
           echo "$out" | grep -q "the reference clock: nothing to calibrate" || {

@@ -144,8 +144,12 @@ and `aring_write` unchanged.
   `sakshi_clock_init` in the clock groups. `level_gate.tcyr` 3 → 10: spans honour `SAKSHI_LEVEL=3`.
 - The bench gains `span_at_filtered`, `span_at_cycle` and `span_cycle_ring`.
 - CI: the build job loads the trace `chrome_trace.tcyr` leaves with Python's `json` and checks its names and args;
-  `build-aarch64` runs `clock_init.tcyr` under `qemu-x86_64-static -cpu qemu64`; `build-cx` runs every test file on
+  `build-aarch64` runs `clock_init.tcyr` under qemu-x86_64 with `-cpu qemu64`; `build-cx` runs every test file on
   cxvm, with the `sakshi.tcyr` floor raised from 149 to 226 rows.
+- CI: `build-aarch64` installs qemu on Ubuntu 26.04 again. `ubuntu-latest` moved to 26.04, where `qemu-user-static`
+  is a virtual package apt will not pick a provider for ("has no installation candidate"), so the lane failed at its
+  install step. It now tries `qemu-user-static`, falls back to `qemu-user-binfmt`, and runs each binary under whichever
+  name the install laid out (`qemu-aarch64-static` or `qemu-aarch64`, likewise for x86_64).
 - Mutation-checked in a scratch copy, one at a time. Reverting the newline guard fails 34 rows. Restoring the exit
   fails `clock_init.tcyr` under qemu64. Re-testing the level in `_exit_at` fails 6 rows, keeping stale skip counts 1,
   not recording a full-stack refusal 2. Ignoring the disable mask fails 3 rows of `level_disable.tcyr`. Dropping JSON

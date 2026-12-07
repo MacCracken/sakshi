@@ -6,7 +6,7 @@
 # the caller. Issue 2026-12-06-first-event-exits-without-invariant-tsc.
 #
 # Natively this checks the counter branch. CI's build-aarch64 lane also runs the
-# x86_64 build under `qemu-x86_64-static -cpu qemu64`, a CPU model with the bit
+# x86_64 build under qemu-x86_64 with `-cpu qemu64`, a CPU model with the bit
 # clear, and there it checks the fallback branch; run that by hand with
 #   cyrius build tests/tcyr/clock_init.tcyr build/clock_init
 #   qemu-x86_64 -cpu qemu64 build/clock_init
