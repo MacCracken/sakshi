@@ -1,0 +1,592 @@
+# Test: sakshi under real threads (2.6.1).
+#
+# README and src/lib.cyr promise three things to a program with threads: the
+# SK_OUT_ATOMIC_RING target is multi-producer safe; a chrome trace takes log
+# events from any thread, on its own track, and may be closed or reopened while
+# they log; and the clock's lazy setup is safe when several threads' first
+# events coincide. Until 2.6.1 no test started a second thread, and 2.6.0 broke
+# the last two: a trace could open with "," or hold two records with no
+# separator, a close could leave records after its "]", write them into a
+# reused descriptor or call address 0, and two threads calibrating at once could
+# leave every timestamp 10-14 s ahead of the reference.
+#
+# Linux only (x86_64 and aarch64, natively and under qemu-user): threads are
+# real there. Elsewhere the body is fenced out and the file prints "0 passed,
+# 0 failed". lib/thread.cyr is not in cyrius.cyml's [deps] stdlib, so it is not
+# vendored into lib/ or pinned by cyrius.lock: the include resolves from the
+# installed toolchain's stdlib, cycc's version-pinned fallback for a lib/
+# include the checkout does not hold.
+#
+# The rows race. On 2.6.0 the trace rows failed in every run (the churn crashed
+# it, 5 runs of 5) and the clock rows in some (1 of 5); on code that is right
+# each passes every time.
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+#ifdef CYRIUS_TARGET_LINUX
+include "lib/thread.cyr"
+#endif
+
+include "src/lib.cyr"
+
+#ifdef CYRIUS_TARGET_LINUX
+# Worker threads, and the flag that releases them together.
+var tt_th: u8[64];
+var tt_go: i64 = 0;
+fn _tt_spawn(fp, n): i64 {
+    atomic_store(&tt_go, 0);
+    var k = 0;
+    while (k < n) {
+        store64(&tt_th + k * 8, thread_create(fp, k));
+        k = k + 1;
+    }
+    return 0;
+}
+fn _tt_join(n): i64 {
+    var k = 0;
+    while (k < n) {
+        thread_join(load64(&tt_th + k * 8));
+        k = k + 1;
+    }
+    return 0;
+}
+fn _tt_wait_go(): i64 {
+    while (atomic_load(&tt_go) == 0) { }
+    return 0;
+}
+
+# A per-process path, "/tmp/sakshi_threads_<tag>.<pid>", NUL-terminated, into
+# dst (64 bytes).
+fn _tt_path(dst, tag, tlen): i64 {
+    _sk_memcpy(dst, "/tmp/sakshi_threads_", 20);
+    _sk_memcpy(dst + 20, tag, tlen);
+    store8(dst + 20 + tlen, 46);
+    var p = _sk_buf_write_number(dst, 21 + tlen, 60, sys_getpid());
+    store8(dst + p, 0);
+    return dst;
+}
+
+# A file read back into tt_file[0, tt_len). 4 MiB, from the heap: a trace closed
+# while threads log is as long as they made it.
+var tt_cap = 4194304;
+var tt_file = alloc(4194304);
+var tt_len: i64 = 0;
+fn _tt_read(path): i64 {
+    tt_len = 0;
+    var fd = _sk_open(path, 0, 0);
+    if (fd < 0) { return fd; }
+    var n = sys_read(fd, tt_file, tt_cap);
+    while (n > 0) {
+        tt_len = tt_len + n;
+        if (tt_len >= tt_cap) { break; }
+        n = sys_read(fd, tt_file + tt_len, tt_cap - tt_len);
+    }
+    sys_close(fd);
+    return tt_len;
+}
+
+# Occurrences of the NUL-terminated needle in the file read back.
+fn _tt_count(needle): i64 {
+    var nlen = strlen(needle);
+    var hits = 0;
+    var i = 0;
+    while (i + nlen <= tt_len) {
+        if (memeq(tt_file + i, needle, nlen) == 1) { hits = hits + 1; }
+        i = i + 1;
+    }
+    return hits;
+}
+
+# 1 when buf[0, n) is well-formed UTF-8 (RFC 3629).
+fn _u8_valid(buf, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var c = load8(buf + i);
+        var k = 0 - 1;
+        if (c < 0x80) { k = 0; }
+        if (c >= 0xC2 && c <= 0xDF) { k = 1; }
+        if (c >= 0xE0 && c <= 0xEF) { k = 2; }
+        if (c >= 0xF0 && c <= 0xF4) { k = 3; }
+        if (k < 0) { return 0; }
+        if (i + k >= n) { return 0; }
+        var lo = 0x80;
+        var hi = 0xBF;
+        if (c == 0xE0) { lo = 0xA0; }
+        if (c == 0xED) { hi = 0x9F; }
+        if (c == 0xF0) { lo = 0x90; }
+        if (c == 0xF4) { hi = 0x8F; }
+        var j = 1;
+        while (j <= k) {
+            var b = load8(buf + i + j);
+            if (b < lo || b > hi) { return 0; }
+            lo = 0x80;
+            hi = 0xBF;
+            j = j + 1;
+        }
+        i = i + k + 1;
+    }
+    return 1;
+}
+
+# A JSON check of the file read back (RFC 8259), independent of sakshi's writer.
+var jv_pos: i64 = 0;
+fn _jv_at(): i64 {
+    if (jv_pos >= tt_len) { return 0 - 1; }
+    return load8(tt_file + jv_pos);
+}
+
+fn _jv_ws(): i64 {
+    var c = _jv_at();
+    while (c == 32 || c == 9 || c == 10 || c == 13) {
+        jv_pos = jv_pos + 1;
+        c = _jv_at();
+    }
+    return c;
+}
+
+fn _jv_hex(c): i64 {
+    if (c >= 48 && c <= 57) { return 1; }
+    if (c >= 97 && c <= 102) { return 1; }
+    if (c >= 65 && c <= 70) { return 1; }
+    return 0;
+}
+
+fn _jv_string(): i64 {
+    if (_jv_at() != 34) { return 0; }
+    jv_pos = jv_pos + 1;
+    while (jv_pos < tt_len) {
+        var c = _jv_at();
+        if (c == 34) {
+            jv_pos = jv_pos + 1;
+            return 1;
+        }
+        if (c < 32) { return 0; }
+        if (c == 92) {
+            jv_pos = jv_pos + 1;
+            var e = _jv_at();
+            var ok = 0;
+            if (e == 34 || e == 92 || e == 47 || e == 98 || e == 102) { ok = 1; }
+            if (e == 110 || e == 114 || e == 116) { ok = 1; }
+            if (e == 117) {
+                var k = 1;
+                while (k <= 4) {
+                    if (jv_pos + k >= tt_len) { return 0; }
+                    if (_jv_hex(load8(tt_file + jv_pos + k)) == 0) { return 0; }
+                    k = k + 1;
+                }
+                jv_pos = jv_pos + 4;
+                ok = 1;
+            }
+            if (ok == 0) { return 0; }
+        }
+        jv_pos = jv_pos + 1;
+    }
+    return 0;
+}
+
+fn _jv_digits(): i64 {
+    var n = 0;
+    var c = _jv_at();
+    while (c >= 48 && c <= 57) {
+        jv_pos = jv_pos + 1;
+        n = n + 1;
+        c = _jv_at();
+    }
+    return n;
+}
+
+fn _jv_number(): i64 {
+    if (_jv_at() == 45) { jv_pos = jv_pos + 1; }
+    if (_jv_at() == 48) {
+        jv_pos = jv_pos + 1;
+    } else {
+        if (_jv_digits() == 0) { return 0; }
+    }
+    if (_jv_at() == 46) {
+        jv_pos = jv_pos + 1;
+        if (_jv_digits() == 0) { return 0; }
+    }
+    var c = _jv_at();
+    if (c == 101 || c == 69) {
+        jv_pos = jv_pos + 1;
+        c = _jv_at();
+        if (c == 43 || c == 45) { jv_pos = jv_pos + 1; }
+        if (_jv_digits() == 0) { return 0; }
+    }
+    return 1;
+}
+
+fn _jv_word(w, n): i64 {
+    if (jv_pos + n > tt_len) { return 0; }
+    if (memeq(tt_file + jv_pos, w, n) == 0) { return 0; }
+    jv_pos = jv_pos + n;
+    return 1;
+}
+
+fn _jv_value(depth): i64 {
+    if (depth > 32) { return 0; }
+    var c = _jv_ws();
+    if (c == 34) { return _jv_string(); }
+    if (c == 45 || (c >= 48 && c <= 57)) { return _jv_number(); }
+    if (c == 116) { return _jv_word("true", 4); }
+    if (c == 102) { return _jv_word("false", 5); }
+    if (c == 110) { return _jv_word("null", 4); }
+    if (c != 91 && c != 123) { return 0; }
+    var close = c + 2;                  # ] is [ + 2, } is { + 2
+    jv_pos = jv_pos + 1;
+    if (_jv_ws() == close) {
+        jv_pos = jv_pos + 1;
+        return 1;
+    }
+    var more = 1;
+    while (more == 1) {
+        if (c == 123) {
+            _jv_ws();
+            if (_jv_string() == 0) { return 0; }
+            if (_jv_ws() != 58) { return 0; }
+            jv_pos = jv_pos + 1;
+        }
+        if (_jv_value(depth + 1) == 0) { return 0; }
+        var d = _jv_ws();
+        jv_pos = jv_pos + 1;
+        if (d == close) { more = 0; }
+        if (d != close && d != 44) { return 0; }
+    }
+    return 1;
+}
+
+# What is wrong with the trace read back, or 0: it must be valid UTF-8 and JSON,
+# open with "[\n" and the process_name metadata record (2.6.1), hold `want`
+# event records after it (any number when want < 0) with one "},\n{" before
+# each and no "}{", and end in "\n]\n" with nothing after it.
+fn _tt_trace_bad(want): i64 {
+    if (tt_len < 5) { return 1; }
+    if (memeq(tt_file, "[\n", 2) == 0) { return 2; }
+    if (memeq(tt_file + tt_len - 3, "\n]\n", 3) == 0) { return 3; }
+    if (_tt_count("\n]\n") != 1) { return 4; }
+    # The metadata record holds two `{"name":`, its own and its args'.
+    var recs = _tt_count("{\"name\":") - 2;
+    if (want >= 0 && recs != want) { return 5; }
+    if (memeq(tt_file + 2, "{\"name\":\"process_name\",\"ph\":\"M\"", 31) == 0) { return 6; }
+    if (_tt_count("},\n{") != recs) { return 7; }
+    if (_tt_count("}{") != 0) { return 8; }
+    if (_u8_valid(tt_file, tt_len) == 0) { return 9; }
+    jv_pos = 0;
+    if (_jv_value(0) == 0) { return 10; }
+    _jv_ws();
+    if (jv_pos != tt_len) { return 11; }
+    return 0;
+}
+
+var tt_trace: u8[64];
+_tt_path(&tt_trace, "trace", 5);
+var tt_victim: u8[64];
+_tt_path(&tt_victim, "victim", 6);
+
+# ================================================================
+# The clock's lazy setup, raced (2.6.1)
+# ================================================================
+test_group("clock: threads whose first events coincide");
+
+# Each trial puts the clock back as a fresh process has it and releases 4
+# threads whose first sakshi call is the same instant. Each compares that
+# reading, and every reading it takes until all 4 first calls have returned
+# (the setup, calibration included, is over by then), with reference reads
+# taken around it. Until 2.6.1 the setup was claimed with a plain
+# check-then-set, so two threads could both calibrate, and a second install
+# could read the first one's half-published state (the new scale with an offset
+# of 0: counter time since boot) as a reading it must never step back from: the
+# clock then ran 10-14 s ahead of the reference for the rest of the process.
+# Now one thread runs the setup, the others read the reference clock until it
+# lands, and the offset is published before the scale. A reading more than 1 s
+# off the reference fails. On 2.6.0 this is a race that each trial loses rarely
+# (from about 1 in 500 trials to 1 in 30, by the host and its load).
+var ck_off: i64 = 0;          # readings more than 1 s off the reference
+var ck_t0: i64 = 0;           # a reference reading taken just before the release
+var ck_first: i64 = 0;        # first calls that have returned
+fn _ck_worker(arg): i64 {
+    _tt_wait_go();
+    # The first call, as close to the other threads' as the release allows.
+    var v = _sk_now_ns();
+    var r1 = _sk_clock_now_ns_raw();
+    if (v < ck_t0 - 1000000000 || v > r1 + 1000000000) { atomic_fetch_add(&ck_off, 1); }
+    atomic_fetch_add(&ck_first, 1);
+    while (atomic_load(&ck_first) < 4) {
+        var r0 = _sk_clock_now_ns_raw();
+        v = _sk_now_ns();
+        r1 = _sk_clock_now_ns_raw();
+        if (v < r0 - 1000000000 || v > r1 + 1000000000) { atomic_fetch_add(&ck_off, 1); }
+    }
+    return 0;
+}
+var ck_trials = 0;
+var ck_late = 0;              # trials that left the clock more than 1 s off
+while (ck_trials < 200) {
+    _sk_clock_init_done = 0;
+    _sk_tsc_scale = 0;
+    _sk_tsc_offset = 0;
+    _sk_tsc_freq_hz = 0;
+    atomic_store(&ck_first, 0);
+    _tt_spawn(&_ck_worker, 4);
+    ck_t0 = _sk_clock_now_ns_raw();
+    atomic_store(&tt_go, 1);
+    _tt_join(4);
+    var ck_d = _sk_now_ns() - _sk_clock_now_ns_raw();
+    if (ck_d > 1000000000 || ck_d < 0 - 1000000000) { ck_late = ck_late + 1; }
+    ck_trials = ck_trials + 1;
+}
+assert_eq(ck_off, 0, "200 trials x 4 threads: no reading more than 1 s off the reference");
+assert_eq(ck_late, 0, "and no trial left the clock off it");
+# The clock the last trial set up is the one this host can use.
+var ck_want = SK_CLOCK_COUNTER;
+#ifdef CYRIUS_ARCH_X86
+if (_sk_cpuid_invariant_tsc() == 0) { ck_want = SK_CLOCK_REFERENCE; }
+#endif
+assert_eq(sakshi_clock_init(), ck_want, "and the clock in force is the one this host can use");
+
+# ================================================================
+# The atomic ring under producers (v2.3.0, first run with threads in 2.6.1)
+# ================================================================
+test_group("atomic ring: 4 producers, every event counted");
+
+# Each reservation is one atomic_fetch_add, so whatever the interleaving the
+# cursor moves by exactly the sum of the event sizes, and every event is counted
+# or, when its range was re-issued before it was written, counted as dropped.
+# The private cursor is read because sakshi_aring_len stops at 4096.
+var ar_per = 3000;
+fn _ar_worker(arg): i64 {
+    _tt_wait_go();
+    var i = 0;
+    while (i < ar_per) {
+        if ((i & 1) == 0) { sakshi_info("mp-even", 7); }
+        if ((i & 1) == 1) { sakshi_warn("mp-odd-longer", 13); }
+        i = i + 1;
+    }
+    return 0;
+}
+sakshi_aring_clear();
+var ar_d0 = _sk_aring_dropped_count();
+sakshi_output_atomic_ring();
+var ar_w0 = _sk_aring_write;
+_tt_spawn(&_ar_worker, 4);
+atomic_store(&tt_go, 1);
+_tt_join(4);
+var ar_total = 4 * ar_per;
+var ar_dropped = _sk_aring_dropped_count() - ar_d0;
+assert_eq(sakshi_aring_event_count() + ar_dropped, ar_total + 1, "12000 events and the META: each counted or dropped");
+var ar_bytes = (ar_total / 2) * (12 + 7) + (ar_total / 2) * (12 + 13);
+assert_eq(_sk_aring_write - ar_w0, ar_bytes, "the cursor moved by exactly their sizes, header and message");
+assert_eq(sakshi_aring_len(), 4096, "and the ring is full");
+
+# ================================================================
+# A chrome trace that threads log into from the moment it opens (2.6.1)
+# ================================================================
+test_group("chrome trace: threads log into it from the moment it opens");
+
+# 2.6.0 wrote its first record without a "," and numbered the records in the
+# order their writers reached a counter, but they reach the file in the order of
+# their write(2)s: when a later record got there first the file read
+# "[\n,\n{..}{..}", invalid JSON: 3 to 7 of these 200 traces on 2.6.0. Since
+# 2.6.1 open writes a metadata record first, so every event record starts with
+# "," and none has to be first. 200 trials: the trace opens, 4
+# threads released together log 8 events each into it (and the atomic ring),
+# then it closes and is read back.
+var tc_per = 8;
+fn _tc_worker(arg): i64 {
+    _tt_wait_go();
+    var i = 0;
+    while (i < tc_per) {
+        sakshi_info("thread event", 12);
+        i = i + 1;
+    }
+    return 0;
+}
+var tc_trials = 0;
+var tc_bad = 0;
+var tc_first_bad = 0;
+while (tc_trials < 200) {
+    sakshi_output_chrome_trace(&tt_trace);
+    _tt_spawn(&_tc_worker, 4);
+    atomic_store(&tt_go, 1);
+    _tt_join(4);
+    sakshi_output_chrome_trace_close();
+    _tt_read(&tt_trace);
+    var tc_why = _tt_trace_bad(4 * tc_per);
+    if (tc_why != 0) {
+        if (tc_bad == 0) { tc_first_bad = tc_why; }
+        tc_bad = tc_bad + 1;
+    }
+    tc_trials = tc_trials + 1;
+}
+assert_eq(tc_bad, 0, "200 traces: each opens [ and its metadata record, holds 32 events, a , before each, parses");
+assert_eq(tc_first_bad, 0, "(the first bad trace's fault: 1-11, see _tt_trace_bad)");
+
+# Each thread's records carry its own tid: a track per thread. The last trace
+# has 4 threads' records, 8 each, and none from this one. The scan starts after
+# the metadata record, which carries the opening thread's tid.
+var tc_tids: u8[64];
+var tc_ntid = 0;
+var tc_mine = 0;
+var tc_i = 0;
+while (tc_i + 3 <= tt_len && memeq(tt_file + tc_i, "},\n", 3) == 0) { tc_i = tc_i + 1; }
+while (tc_i + 7 <= tt_len) {
+    if (memeq(tt_file + tc_i, ",\"tid\":", 7) == 1) {
+        var tc_v = 0;
+        var tc_j = tc_i + 7;
+        while (tc_j < tt_len && load8(tt_file + tc_j) >= 48 && load8(tt_file + tc_j) <= 57) {
+            tc_v = tc_v * 10 + load8(tt_file + tc_j) - 48;
+            tc_j = tc_j + 1;
+        }
+        if (tc_v == sys_getpid()) { tc_mine = tc_mine + 1; }
+        var tc_k = 0;
+        var tc_seen = 0;
+        while (tc_k < tc_ntid) {
+            if (load64(&tc_tids + tc_k * 8) == tc_v) { tc_seen = 1; }
+            tc_k = tc_k + 1;
+        }
+        if (tc_seen == 0 && tc_ntid < 8) {
+            store64(&tc_tids + tc_ntid * 8, tc_v);
+            tc_ntid = tc_ntid + 1;
+        }
+    }
+    tc_i = tc_i + 1;
+}
+assert_eq(tc_ntid, 4, "the records carry 4 tids, one per thread");
+assert_eq(tc_mine, 0, "none of them this thread's");
+
+# ================================================================
+# Closed and reopened while threads log (2.6.1)
+# ================================================================
+test_group("chrome trace: closed and reopened while threads log");
+
+# Until 2.6.1 close wrote its "]" and closed the file while other threads were
+# between loading the descriptor and writing it: their records landed after the
+# "]", or in whatever file next took that descriptor number (27 to 47 of these
+# 50 rounds on 2.6.0), and a writer pointer read twice could be 0 by the second
+# read, a call to address 0. Now close waits, bounded, for writers already in
+# (and parks the trace, open and without its "]", if they take longer), and each
+# emit site reads the pointer once. 50 rounds: 4 threads log a burst of 100
+# events each; the trace closes once 10 events are in, while they still log;
+# another file is opened at once, which takes the trace's descriptor number, and
+# kept open until the bursts are over.
+var cr_round: i64 = 0;
+var cr_done: i64 = 0;
+var cr_stop: i64 = 0;
+var cr_events: i64 = 0;
+fn _cr_worker(arg): i64 {
+    var seen = 0;
+    while (atomic_load(&cr_stop) == 0) {
+        var rd = atomic_load(&cr_round);
+        if (rd != seen) {
+            seen = rd;
+            var i = 0;
+            while (i < 100) {
+                sakshi_info("worker event", 12);
+                atomic_fetch_add(&cr_events, 1);
+                i = i + 1;
+            }
+            atomic_fetch_add(&cr_done, 1);
+        }
+    }
+    return 0;
+}
+_tt_spawn(&_cr_worker, 4);
+var cr_rounds = 0;
+var cr_bad = 0;
+var cr_first_bad = 0;
+var cr_leaked = 0;
+var cr_reused = 0;
+while (cr_rounds < 50) {
+    var cr_fd = sakshi_output_chrome_trace(&tt_trace);
+    atomic_store(&cr_done, 0);
+    atomic_store(&cr_events, 0);
+    atomic_fetch_add(&cr_round, 1);
+    var cr_spin = 0;
+    while (atomic_load(&cr_events) < 10 && cr_spin < 100000000) { cr_spin = cr_spin + 1; }
+    sakshi_output_chrome_trace_close();
+    var cr_v = _sk_open(&tt_victim, 577, 0x1A4);           # O_WRONLY | O_CREAT | O_TRUNC
+    if (cr_v == cr_fd) { cr_reused = cr_reused + 1; }
+    cr_spin = 0;
+    while (atomic_load(&cr_done) < 4 && cr_spin < 1000000000) { cr_spin = cr_spin + 1; }
+    sys_close(cr_v);
+    _tt_read(&tt_victim);
+    if (_tt_count("\"name\":") != 0) { cr_leaked = cr_leaked + 1; }
+    _tt_read(&tt_trace);
+    var cr_why = _tt_trace_bad(0 - 1);
+    if (cr_why != 0) {
+        if (cr_bad == 0) { cr_first_bad = cr_why; }
+        cr_bad = cr_bad + 1;
+    }
+    cr_rounds = cr_rounds + 1;
+}
+atomic_store(&cr_stop, 1);
+_tt_join(4);
+assert_eq(cr_bad, 0, "50 traces closed mid-burst: each ends in ] with nothing after it, and parses");
+assert_eq(cr_first_bad, 0, "(the first bad trace's fault: 1-11, see _tt_trace_bad)");
+assert_eq(cr_leaked, 0, "no record reached the file opened after a close");
+assert_gt(cr_reused, 0, "which took the trace's descriptor number");
+
+# The race 2.6.0 lost by calling address 0: a close between an emit site's test
+# of the writer pointer and its call through it. 4 threads log without pause
+# while the trace is opened and closed 5000 times; reaching the rows below is
+# the test (2.6.0 crashed inside these 5000 in 5 runs of 5).
+var cc_go: i64 = 0;
+fn _cc_worker(arg): i64 {
+    while (atomic_load(&cc_go) == 1) { sakshi_info("churn", 5); }
+    return 0;
+}
+atomic_store(&cc_go, 1);
+_tt_spawn(&_cc_worker, 4);
+var cc_n = 0;
+while (cc_n < 5000) {
+    sakshi_output_chrome_trace(&tt_trace);
+    sakshi_output_chrome_trace_close();
+    cc_n = cc_n + 1;
+}
+atomic_store(&cc_go, 0);
+_tt_join(4);
+assert_eq(cc_n, 5000, "5000 opens and closes under 4 logging threads, and the process is still here");
+_tt_read(&tt_trace);
+assert_eq(_tt_trace_bad(0 - 1), 0, "the last of those traces is whole");
+
+sakshi_set_output(SK_OUT_STDERR);
+sakshi_aring_clear();
+sys_unlink(&tt_trace);
+sys_unlink(&tt_victim);
+
+# ================================================================
+# The hook target once threads exist (2.6.1)
+# ================================================================
+test_group("hook target: once threads exist, every thread's event reaches the hook");
+
+# 2.6.1's re-entrancy guard (output.cyr) is one flag for the process. In a
+# program with threads it would turn an event another thread raises while one
+# thread is inside the hook into a stderr line, which is how agnosai calls it.
+# So it applies only while the program is single-threaded. Here each hook call
+# waits until the other thread's call has arrived: diverted, it never would.
+var hk_calls: i64 = 0;
+var hk_timeouts: i64 = 0;
+fn _hk_hook(ts, level, category, msg, msg_len, sixth): i64 {
+    atomic_fetch_add(&hk_calls, 1);
+    var spin = 0;
+    while (atomic_load(&hk_calls) < 2 && spin < 200000000) { spin = spin + 1; }
+    if (atomic_load(&hk_calls) < 2) { atomic_fetch_add(&hk_timeouts, 1); }
+    return 0;
+}
+fn _hk_worker(arg): i64 {
+    _tt_wait_go();
+    sakshi_info("hook event", 10);
+    return 0;
+}
+sakshi_set_emit_hook(&_hk_hook);
+_tt_spawn(&_hk_worker, 2);
+atomic_store(&tt_go, 1);
+_tt_join(2);
+sakshi_clear_emit_hook();
+assert_eq(hk_calls, 2, "both threads' events reach the hook");
+assert_eq(hk_timeouts, 0, "each while the other is still inside it");
+#endif
+
+var r = assert_summary();

@@ -7,29 +7,46 @@ on:
     branches: [main]
   workflow_call:
 
+# Least privilege (2.6.1): every job here only reads the repository. Release
+# (release.yml) calls this workflow as its CI gate; a called workflow can only
+# lower the token it is handed, never raise it.
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# The gates live in scripts/check.sh (2.6.1). A step below runs
+# `sh scripts/check.sh <gate>`, which is also how a developer runs it, so CI
+# and a local run cannot drift apart. What stays inline is what needs a CI
+# machine: installing the toolchain and the runners, and the checks that need
+# a clean checkout.
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Cyrius toolchain
         run: |
-          set -e
+          set -eo pipefail
           # The cyrius.cyml `[package].cyrius` pin is the single source of
           # truth for the toolchain version (CLAUDE.md § Scaffolding) — no
-          # version is hardcoded in this YAML. Read the pin and hand it to the
-          # upstream installer, which fetches + lays out $HOME/.cyrius/{bin,lib}
-          # (including the cycc_aarch64 / cycc_win cross-backends). Mirrors patra.
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          # version is hardcoded in this YAML. The installer is fetched from
+          # that tag (until 2.6.1, from cyrius's main) and downloaded whole
+          # before it runs. It lays out $HOME/.cyrius/{bin,lib}, including the
+          # cycc_aarch64 / cycc_win / cycc_cx cross-backends. An empty pin or a
+          # tag that does not exist fails here.
+          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
+          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify toolchain
@@ -41,87 +58,51 @@ jobs:
       - name: cyrius.lock is committed and current
         # cyrius.lock is committed since 2.5.8. `cyrius deps` above already
         # exits 1 when a vendored leaf's hash differs from the lock (a pin move
-        # without `cyrius deps --relock`); `--verify` re-checks every row, and
-        # the porcelain test catches a lock that was never committed (deps
-        # writes a fresh one and exits 0) or one it rewrote.
+        # without `cyrius deps --relock`); the deps gate (`deps --verify`)
+        # re-checks every row, and the porcelain test catches a lock that was
+        # never committed (deps writes a fresh one and exits 0) or one it rewrote.
         run: |
-          cyrius deps --verify
+          sh scripts/check.sh deps
           if [ -n "$(git status --porcelain -- cyrius.lock)" ]; then
-            echo "ERROR: cyrius.lock is missing or stale. Run 'cyrius deps' and commit it."
+            echo "::error::cyrius.lock is missing or stale. Run 'cyrius deps' and commit it."
             git status --porcelain -- cyrius.lock
             exit 1
           fi
           echo "cyrius.lock covers lib/ ✓"
 
       - name: Lint
-        # Auto-discover every source/test/dist file so new modules + tests are
-        # covered without editing CI (the old hardcoded list missed tests/ and
-        # any module added later). Treat any cyrlint "  warn " line as a failure
-        # — `cyrius lint` itself exits 0 on warnings, so CI must enforce it.
-        # (Mirrors yukti's CI lint gate; added after the 2.3.1 clock fix, where a
-        # line-length warning in an edited file would otherwise have slipped through.)
-        run: |
-          fail=0
-          for f in src/*.cyr programs/*.cyr tests/tcyr/*.tcyr tests/bcyr/*.bcyr fuzz/*.fcyr dist/sakshi.cyr; do
-            [ -e "$f" ] || continue
-            out=$(cyrius lint "$f" 2>&1)
-            echo "$out"
-            if echo "$out" | grep -qE '^\s*warn '; then
-              fail=1
-            fi
-          done
-          [ $fail -eq 0 ] || { echo "lint: warnings present"; exit 1; }
+        # Every source, program, test, bench and fuzz file plus dist/sakshi.cyr,
+        # found by glob, so a new file is covered without a CI edit. Plain
+        # `cyrius lint` exits 0 on warnings, so until 2.6.1 this step grepped
+        # for cyrlint's "  warn " lines; `--exit-with-count` now makes the exit
+        # status the warning count, and 1 for a file it cannot read.
+        run: sh scripts/check.sh lint
 
       - name: Format
-        # `cyrius fmt --check` over the same auto-discovered set as the lint gate
-        # above. cyrfmt exits 1 and names the first differing line, so unlike
-        # `cyrius lint` (which exits 0 even on warnings) this needs no grep —
-        # the exit code IS the gate. Added in 2.5.1; the whole tree was
-        # canonically formatted in that release, so this starts green and stays
-        # that way. Fix locally with `cyrius fmt <file>` (rewrites in place).
-        run: |
-          fail=0
-          for f in src/*.cyr programs/*.cyr tests/tcyr/*.tcyr tests/bcyr/*.bcyr fuzz/*.fcyr dist/sakshi.cyr; do
-            [ -e "$f" ] || continue
-            if ! cyrius fmt "$f" --check; then
-              echo "::error file=$f::not canonically formatted — run 'cyrius fmt $f'"
-              fail=1
-            fi
-          done
-          [ $fail -eq 0 ] || { echo "fmt: files are not canonically formatted"; exit 1; }
-          echo "fmt: all files canonically formatted ✓"
+        # `cyrius fmt --check` over the same set as lint. cyrfmt exits 1 and
+        # names the first differing line, so the exit code is the gate. Added in
+        # 2.5.1, when the whole tree was canonically formatted. Fix locally with
+        # `cyrius fmt <file>` (rewrites in place).
+        run: sh scripts/check.sh fmt
 
       - name: Documentation coverage
-        # `cyrius doc --check` fails (exit 1) and NAMES every function with no
-        # preceding doc comment.
-        #
-        # It counts the PUBLIC surface only — `sakshi_*`, not the `_sk_*`
-        # internals. Verified by correlation across src/ at the time this was
-        # added: format.cyr 0 public -> 0 counted, error.cyr 8 -> 8,
-        # output.cyr 20 public of 30 total -> 20, span.cyr 8 of 9 -> 8. So this
-        # gate is exactly "every public sakshi_* function carries a doc comment",
-        # which is the contract that matters to consumers, and it does not
-        # demand prose on private helpers.
-        #
-        # Scoped to src/ deliberately: dist/sakshi.cyr is generated by
-        # concatenating src/, so gating it too would only re-report the same
-        # functions, and tests/programs are not API.
-        #
-        # Verified non-vacuous before being added (2.5.1): a fn with no comment
-        # exits 1 and is listed by name, a documented one exits 0. This repo has
-        # an ecosystem sibling whose audit found gates that could not fail, so
-        # the check was proven to fail before it was trusted to pass.
-        run: |
-          fail=0
-          for f in src/*.cyr; do
-            [ -e "$f" ] || continue
-            out=$(cyrius doc --check "$f" 2>&1)
-            echo "$f: $out"
-            echo "$out" | grep -q 'undocumented:' && fail=1
-            cyrius doc --check "$f" >/dev/null 2>&1 || fail=1
-          done
-          [ $fail -eq 0 ] || { echo "doc: undocumented public functions present"; exit 1; }
-          echo "doc: every public sakshi_* function documented ✓"
+        # `cyrius doc --check` exits 1 and names every function with no
+        # preceding doc comment. It counts the public surface only — `sakshi_*`,
+        # not the `_sk_*` internals — so this gate is exactly "every public
+        # sakshi_* function carries a doc comment" (verified by correlation over
+        # src/ when it was added in 2.5.1). Scoped to src/: dist/sakshi.cyr is
+        # src/ concatenated, and tests and programs are not API. Proven to fail
+        # before it was trusted to pass: an undocumented fn exits 1 by name.
+        run: sh scripts/check.sh doc
+
+      - name: Public API surface (docs/api.snapshot)
+        # `cyrius api-surface --scope=project` records each public fn of src/
+        # as module::name/arity (2.6.1). A fn removed or re-aritied since the
+        # snapshot is a breaking change and fails. So does an added fn the
+        # snapshot lacks, because a snapshot that does not record a fn cannot
+        # catch its later removal: record it in the same change with
+        # `cyrius api-surface --update --scope=project --snapshot=docs/api.snapshot`.
+        run: sh scripts/check.sh api
 
       - name: Verify dist/ is in sync with src/ (cyrius distlib)
         # `cyrius distlib --check` regenerates dist/sakshi.cyr + dist/sakshi.deps
@@ -129,94 +110,101 @@ jobs:
         # when either differs from the committed file. scripts/bundle.sh did this
         # until 2.5.7; distlib also compile-verifies the bundle on every target
         # and writes its requires block, which bundle.sh stripped.
-        # Then regenerate in place and require a clean tree, so a dist/ file the
-        # check does not cover cannot drift either.
+        # Then (CI only: it rewrites dist/) regenerate in place and require a
+        # clean tree, so a dist/ file the check does not cover cannot drift.
         run: |
-          cyrius distlib --check
+          sh scripts/check.sh distlib
           cyrius distlib
           if ! git diff --quiet -- dist/ || [ -n "$(git status --porcelain -- dist/)" ]; then
-            echo "ERROR: dist/ is stale. Run 'cyrius distlib' and commit the result."
+            echo "::error::dist/ is stale. Run 'cyrius distlib' and commit the result."
             git status --porcelain -- dist/
             git --no-pager diff -- dist/ | head -40
             exit 1
           fi
           echo "dist/sakshi.cyr + dist/sakshi.deps match src/ ✓"
 
-      - name: Build (DCE)
-        # SAKSHI_SMOKE comes from cyrius.cyml `[build] defines` (read since
-        # cyrius 6.6.17); an explicit -D would replace that list.
-        run: |
-          mkdir -p build
-          CYRIUS_DCE=1 cyrius build programs/smoke.cyr build/sakshi-smoke
-
-      - name: Smoke
-        # Assert the line, as the aarch64 and PE lanes do: without SAKSHI_SMOKE
-        # the smoke never calls main() and exits 0 having printed nothing.
-        run: |
-          out=$(./build/sakshi-smoke 2>&1)
-          echo "$out"
-          echo "$out" | grep -q "sakshi smoke ok" || { echo "::error::smoke emitted no 'sakshi smoke ok' line"; exit 1; }
+      - name: Build (DCE), smoke, static-data budget
+        # The DCE smoke must print 'sakshi smoke ok', as on the aarch64 and PE
+        # lanes: without SAKSHI_SMOKE (cyrius.cyml's [build] defines, read since
+        # cyrius 6.6.17) it never calls main() and exits 0 having printed
+        # nothing. Then its bss must fit the budget in scripts/check.sh, and
+        # src/ must declare no bare top-level `var name[N]`, which reserves N
+        # 8-byte slots: until 2.5.10 that shape put 69,232 B of static data in
+        # every consumer, and no other gate notices it coming back (2.6.1).
+        run: sh scripts/check.sh smoke
 
       - name: Test
-        # Auto-discover every tests/tcyr/*.tcyr (sakshi.tcyr; level_gate.tcyr,
-        # compiled at SAKSHI_LEVEL=3 to prove compile-time level elimination;
-        # level_disable.tcyr, built with SAKSHI_DISABLE_DEBUG; clock_init.tcyr;
-        # chrome_trace.tcyr; syscall_consts.tcyr). Matches scripts/test.sh.
-        run: cyrius test
+        # scripts/test.sh: `cyrius test` over every tests/tcyr/*.tcyr, then
+        # tests/tcyr/raw_include.tcyr built --no-deps. `cyrius test` prepends
+        # the [deps] stdlib, which supplies the bundle's two leaves (fnptr,
+        # atomic) and so cannot tell a bundle without its requires block apart;
+        # --no-deps prepends nothing, which is what a raw
+        # `include "dist/sakshi.cyr"` consumer gets (the 2.5.6 bundle fails it,
+        # the 2.5.7 one builds and exits 0).
+        run: sh scripts/check.sh test
 
       - name: The chrome trace parses as JSON
         # chrome_trace.tcyr (2.6.0) checks the trace it writes byte for byte;
-        # this loads the trace it leaves behind with a parser that is not the
+        # this runs it again and loads the trace with a parser that is not the
         # test's own, and checks the escaped name and the args came back intact.
-        run: |
-          python3 -I -c '
-          import json
-          t = json.load(open("/tmp/sakshi_chrome_trace_test.json", encoding="utf-8"))
-          assert [r["ph"] for r in t] == ["B", "i", "B", "E", "B", "E", "E"], t
-          assert t[1]["args"] == {"iter": "42"}, t[1]
-          assert t[2]["name"] == "a\"b\\c\n\t\x01", t[2]
-          assert t[4]["name"] == "x" * 396 + "...", t[4]["name"]
-          assert all(a["ts"] <= b["ts"] for a, b in zip(t, t[1:]))
-          print(len(t), "records parse ✓")
-          '
+        run: sh scripts/check.sh trace
 
-      - name: Raw include of dist/sakshi.cyr (no auto-prepend)
-        # tests/tcyr/raw_include.tcyr includes ONLY dist/sakshi.cyr. `cyrius test`
-        # above auto-prepends the [deps] stdlib, which supplies the bundle's two
-        # leaves (fnptr, atomic) and so cannot tell a bundle without its requires
-        # block apart. --no-deps builds the file with nothing prepended, which is
-        # what a raw `include "dist/sakshi.cyr"` consumer gets: the 2.5.6 bundle
-        # fails here (3 reachable undefined fns), the 2.5.7 one builds and exits 0.
-        # Matches scripts/test.sh.
-        run: |
-          mkdir -p build
-          cyrius build --no-deps tests/tcyr/raw_include.tcyr build/raw_include
-          ./build/raw_include
+      - name: Fuzz
+        # Every *.fcyr harness (`cyrius fuzz` walks fuzz/ and tests/), run as
+        # consumers build it and again under --poison, the allocator poison
+        # mode. Until the first harness lands this prints that there is none:
+        # `cyrius fuzz` itself fails on an empty corpus.
+        run: sh scripts/check.sh fuzz
 
-      - name: Bench
-        run: cyrius bench tests/bcyr/sakshi.bcyr
+      - name: Compile-only targets (AGNOS, Mach-O x86_64, Mach-O arm64)
+        # CI can run none of these, so syscall_consts.tcyr's #assert rows are
+        # compiled for each (2.6.1): `cyrius build --agnos`, after a probe that
+        # proves --agnos defines CYRIUS_TARGET_AGNOS; CYRIUS_MACHO=1; and
+        # CYRIUS_MACHO_ARM=1 --aarch64, each output checked with `file`. A
+        # warning on sakshi's own sources fails it, as on the PE lane.
+        run: sh scripts/check.sh xcompile
+
+      - name: Bench (a trend, never a gate)
+        # Every tests/bcyr bench. The output is kept whole in build/bench.txt
+        # and its rows go to build/bench.csv (benchmark,avg_ns,min_ns,max_ns,
+        # iters; scripts/bench-csv.awk, since cyrius bench prints no CSV),
+        # uploaded below for the closeout's baseline comparison. No number is
+        # compared with anything; a bench that does not build or run fails.
+        run: sh scripts/check.sh bench
+
+      - name: Upload the bench CSV
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench
+          path: |
+            build/bench.csv
+            build/bench.txt
 
   build-aarch64:
     name: Cross-build + run (aarch64)
-    # Cross-build + RUN gate. Cross-builds the smoke for aarch64 and executes
-    # it under qemu-user, asserting a known log line reaches stderr — the
-    # aarch64 analog of the build-windows/wine gate. This lane was compile-only
-    # until cyrius 6.1.16 cleared the upstream stdlib bug (the aarch64 codegen
-    # path hit unresolved `vec_get` / `vec_len` and crashed the binary, exit
-    # 127); 6.1.16 builds clean and the static ELF runs under qemu.
+    # Cross-build + RUN gate: the smoke and every tests/tcyr file are built for
+    # aarch64 and run under qemu-user — the aarch64 analog of the
+    # build-windows/wine gate. This lane was compile-only until cyrius 6.1.16
+    # cleared the upstream stdlib bug (the aarch64 codegen path hit unresolved
+    # `vec_get` / `vec_len` and crashed the binary, exit 127); 6.1.16 builds
+    # clean and the static ELF runs under qemu.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Cyrius toolchain
         run: |
-          set -e
-          # Pin-driven install via the upstream script (CLAUDE.md § Scaffolding);
-          # lays out $HOME/.cyrius/{bin,lib} including cycc_aarch64. Mirrors patra.
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          set -eo pipefail
+          # Pin-driven install from the pinned tag's installer (see the build
+          # job); lays out $HOME/.cyrius/{bin,lib} including cycc_aarch64.
+          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
+          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify cycc_aarch64 present
@@ -249,8 +237,19 @@ jobs:
 
       - name: Cross-build smoke (--aarch64, DCE)
         run: |
+          # Then no warning from sakshi's own sources, as on the PE lane (2.6.1).
+          # cycc warns when an x86_64 syscall number reaches an aarch64 build,
+          # the shape of the 2.2.2 defect: an x86_64 gettid (186, `msgget` on
+          # aarch64) warns here at output.cyr. The stdlib's own warnings,
+          # lib/..., are not sakshi's to gate.
+          set -o pipefail
           mkdir -p build
-          CYRIUS_DCE=1 cyrius build --aarch64 programs/smoke.cyr build/sakshi-smoke-aarch64
+          CYRIUS_DCE=1 cyrius build --aarch64 programs/smoke.cyr build/sakshi-smoke-aarch64 2>&1 | tee build/aarch64.log
+          if grep -q 'warning:src/' build/aarch64.log; then
+            echo "::error::the aarch64 build warns on sakshi's own sources"
+            grep 'warning:src/' build/aarch64.log
+            exit 1
+          fi
 
       - name: Verify aarch64 ELF
         run: |
@@ -274,46 +273,66 @@ jobs:
           }
           echo "aarch64 stderr logging reaches output ✓"
 
-      - name: x86_64 without an invariant TSC (qemu64) — logging returns
+      - name: Tests under qemu-aarch64 (every tests/tcyr file)
+        # 2.6.1. Until then only the smoke ran here, so an aarch64-only defect
+        # in code the smoke never reaches (the openat path, the chrome trace's
+        # getpid / gettid, cntvct calibration) passed every lane: a wrong
+        # aarch64 gettid still printed 'sakshi smoke ok' here. Every
+        # tests/tcyr/*.tcyr, found by glob, is built --aarch64 and run; a unit
+        # fails on a build that warns on src/, a non-zero exit, or a last line
+        # that is not "N passed, 0 failed" (a file fenced off aarch64 prints
+        # "0 passed, 0 failed" and passes). raw_include.tcyr is built --no-deps.
+        run: sh scripts/check.sh aarch64
+
+      - name: x86_64 without an invariant TSC (qemu64) — every tests/tcyr file
         # 2.6.0, issue 2026-12-06-first-event-exits-without-invariant-tsc. The
         # qemu64 CPU model clears CPUID 0x80000007 EDX bit 8. Until 2.6.0 the
         # first event on such a host exited the program with status 1 from
-        # inside sakshi's clock setup; clock_init.tcyr's fallback branch checks
-        # that it now logs, returns, and reports SK_CLOCK_REFERENCE. The same
-        # binary runs the counter branch natively in the build job.
-        run: |
-          mkdir -p build
-          cyrius build tests/tcyr/clock_init.tcyr build/clock_init
-          rc=0; out=$("$QEMU_X86_64" -cpu qemu64 build/clock_init 2>&1) || rc=$?
-          echo "$out"
-          [ "$rc" = 0 ] || { echo "::error::clock_init.tcyr exited $rc under -cpu qemu64"; exit 1; }
-          echo "$out" | grep -q "the reference clock: nothing to calibrate" || {
-            echo "::error::qemu64 did not take the reference-clock branch"; exit 1; }
-          echo "$out" | tail -1 | grep -q " passed, 0 failed" || { echo "::error::clock_init.tcyr failed under qemu64"; exit 1; }
-          echo "no invariant TSC: events log and return on the reference clock ✓"
+        # inside sakshi's clock setup, and 2.6.0 made such a host supported: it
+        # reads the reference clock on every event. So every tests/tcyr file
+        # runs here (2.6.1; until then clock_init.tcyr alone), under the same
+        # rules as the qemu-aarch64 step, and clock_init.tcyr must take its
+        # reference-clock branch. The build job runs the same x86_64 code on
+        # the counter, natively.
+        run: sh scripts/check.sh qemu64
 
   build-windows:
     name: Cross-build + run (Windows PE)
     # PE build+RUN gate. Like the aarch64 lane (qemu), this one executes the
-    # binary — under wine — and asserts a known log line reaches stderr — the
-    # gate that would have caught the
-    # v2.2.6 silent-drop regression (var-slot syscall numbers defeat the PE
-    # reroute) at commit time instead of in a downstream consumer.
+    # smoke and every tests/tcyr file — under wine — and asserts a known log
+    # line reaches stderr: the gate that would have caught the v2.2.6
+    # silent-drop regression (var-slot syscall numbers defeat the PE reroute)
+    # at commit time instead of in a downstream consumer.
     # See docs/development/issues/archive/2026-06-09-windows-pe-var-syscall-no-reroute.md.
     runs-on: ubuntu-latest
+    env:
+      WINEDEBUG: "-all"
+      # The units are console apps; they never need .NET or an HTML engine.
+      # wine is installed --no-install-recommends, so wine-mono/wine-gecko
+      # are absent and first-run prefix creation would otherwise try to
+      # fetch them from winehq.org. Stub them out.
+      WINEDLLOVERRIDES: "mscoree,mshtml="
+      # On a fault, fail with output instead of waiting on winedbg.
+      WINEDBG_NOCRASHDLG: "1"
+      WINEPREFIX: ${{ github.workspace }}/.winepfx
+      WINEARCH: win64
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Cyrius toolchain
         run: |
-          set -e
-          # Pin-driven install via the upstream script (CLAUDE.md § Scaffolding);
-          # lays out $HOME/.cyrius/{bin,lib} including the cycc_win PE backend.
-          # Mirrors patra.
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          set -eo pipefail
+          # Pin-driven install from the pinned tag's installer (see the build
+          # job); lays out $HOME/.cyrius/{bin,lib} including the cycc_win PE
+          # backend.
+          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
+          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Verify cycc_win present
@@ -364,17 +383,6 @@ jobs:
           echo "sakshi-smoke.exe: $(wc -c < build/sakshi-smoke.exe) bytes"
 
       - name: Run under wine — assert log reaches stderr
-        env:
-          WINEDEBUG: "-all"
-          # The smoke is a console app; it never needs .NET or an HTML engine.
-          # wine is installed --no-install-recommends, so wine-mono/wine-gecko
-          # are absent and first-run prefix creation would otherwise try to
-          # fetch them from winehq.org. Stub them out.
-          WINEDLLOVERRIDES: "mscoree,mshtml="
-          # On a fault, fail with output instead of waiting on winedbg.
-          WINEDBG_NOCRASHDLG: "1"
-          WINEPREFIX: ${{ github.workspace }}/.winepfx
-          WINEARCH: win64
         run: |
           # The whole point of the gate: a clean-compiling PE that logged
           # NOTHING is the bug. Capture the binary's output and require the
@@ -393,11 +401,20 @@ jobs:
           }
           echo "PE stderr logging reaches output ✓"
 
+      - name: Tests under wine (every tests/tcyr file)
+        # 2.6.1. Until then only the smoke ran here, so PE-only code the smoke
+        # never reaches went unchecked: QPC (swapping the QPC and QPF numbers
+        # still printed 'sakshi smoke ok', and failed 10 sakshi.tcyr rows) and
+        # the file-open flag translation. Same loop and rules as the
+        # qemu-aarch64 step, built --win and run under wine with the job's
+        # WINE* environment.
+        run: sh scripts/check.sh win
+
   build-cx:
     name: Cross-build + run (cx bytecode, cxvm)
     # cx build+RUN gate (2.5.9), the cx analog of the qemu and wine lanes: the
-    # smoke, the cyrius issue's repro over dist/sakshi.cyr, syscall_consts.tcyr
-    # and the whole sakshi.tcyr suite are built with cycc_cx and run on cxvm.
+    # smoke, the cyrius issue's repro over dist/sakshi.cyr and every tests/tcyr
+    # file are built with cycc_cx and run on cxvm.
     # Until 2.5.9 nothing built sakshi for cx, and it did not compile there: the
     # cx driver predefines CYRIUS_TARGET_CX and no CYRIUS_ARCH_*, and every
     # syscall number but clock_gettime sat under an arch guard (cyrius issue
@@ -405,46 +422,37 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install Cyrius toolchain
         run: |
-          set -e
-          # Pin-driven install via the upstream script (CLAUDE.md § Scaffolding).
-          # Mirrors the other lanes.
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          set -eo pipefail
+          # Pin-driven install from the pinned tag's installer (see the build
+          # job). Mirrors the other lanes.
+          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
+          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Resolve dependencies
         run: cyrius deps
 
-      - name: cx compiler (cycc_cx) and VM (cxvm)
-        # cxvm ships in every install. cycc_cx is built by a source install but is
-        # not in the x86_64-linux release tarball (cyrius 6.7.9 ships cxvm only).
-        # When the install has none, build it from the pinned tag's own source
-        # with the installed cycc, as cyrius's install.sh does; for 6.7.9 that is
-        # byte-identical to the cycc_cx a source install lays out. `cyrius build
-        # --target=cx` looks in the install's bin/, then in ./build/.
+      - name: Verify cycc_cx and cxvm present
+        # The x86_64-linux release tarball ships both since cyrius 6.7.10, whose
+        # release.yml builds cycc_cx, refuses a tarball without it, and copies
+        # it beside cxvm (this lane, 2.5.9, found it missing). The fallback that
+        # built cycc_cx from the pinned tag's source stood here until 2.6.1.
         run: |
-          set -eo pipefail
-          command -v cxvm >/dev/null || { echo "::error::cxvm missing from the Cyrius install"; exit 1; }
-          if [ -x "$HOME/.cyrius/bin/cycc_cx" ]; then
-            echo "cycc_cx: from the install"
-          else
-            CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
-            echo "cycc_cx: not in the install; building it from cyrius $CYRIUS_VERSION's source"
-            src=$(mktemp -d)
-            curl -sSfL "https://codeload.github.com/MacCracken/cyrius/tar.gz/refs/tags/$CYRIUS_VERSION" | \
-              tar -xz -C "$src" --strip-components=1
-            (cd "$src" && cycc < src/main_cx.cyr > cycc_cx)
-            mkdir -p build
-            cp "$src/cycc_cx" build/cycc_cx
-            chmod +x build/cycc_cx
-            rm -rf "$src"
-            [ -s build/cycc_cx ] || { echo "::error::could not build cycc_cx"; exit 1; }
-          fi
+          for b in cycc_cx cxvm; do
+            if [ ! -x "$HOME/.cyrius/bin/$b" ]; then
+              echo "::error::$b missing from the Cyrius install"
+              exit 1
+            fi
+          done
 
       - name: Smoke on cxvm — assert the log and the span reach stderr
         run: |
@@ -473,59 +481,63 @@ jobs:
           cxvm < build/repro.cyx
           echo "the bundle compiles for cx and exits 0 on cxvm ✓"
 
-      - name: Tests on cxvm (every tests/tcyr file but raw_include)
+      - name: Tests on cxvm (every tests/tcyr file)
+        # Every tests/tcyr/*.tcyr by glob (until 2.6.1 a hardcoded list, which
+        # skipped a new file), same rules as the qemu-aarch64 step.
         # sakshi.tcyr fences its three cycle-counter groups off cx and runs a cx
         # clock group and the UDP refusal instead: 149 rows in 2.5.9, 226 in
-        # 2.6.0, the floor below, so a fence that swallows the suite cannot
-        # pass. clock_init.tcyr takes its reference-clock branch on cx.
-        run: |
-          set -e
-          mkdir -p build
-          for t in syscall_consts sakshi level_gate level_disable clock_init chrome_trace; do
-            cyrius build --target=cx "tests/tcyr/$t.tcyr" "build/$t.cyx"
-            rc=0; cxvm < "build/$t.cyx" > "build/$t.cx.out" 2>&1 || rc=$?
-            last=$(tail -1 "build/$t.cx.out")
-            echo "$t on cxvm: $last (exit $rc)"
-            if [ "$rc" != 0 ] || ! echo "$last" | grep -q ' passed, 0 failed'; then
-              grep -E 'FAIL|^cxvm:' "build/$t.cx.out" | head -20
-              echo "::error::tests/tcyr/$t.tcyr fails on cxvm"
-              exit 1
-            fi
-          done
-          n=$(tail -1 build/sakshi.cx.out | sed 's/ passed.*//')
-          [ "$n" -ge 226 ] || { echo "::error::sakshi.tcyr ran only $n rows on cxvm (floor 226)"; exit 1; }
-          echo "sakshi on cx: $n rows ✓"
+        # 2.6.0, the floor scripts/check.sh holds it to, so a fence that
+        # swallows the suite cannot pass. clock_init.tcyr takes its
+        # reference-clock branch on cx.
+        run: sh scripts/check.sh cx
 
   security:
     name: Security Scan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Scan for dangerous patterns
-        run: |
-          WARN=0
-          if grep -rn 'syscall(59' src/ 2>/dev/null | grep -v "# "; then
-            echo "WARN: raw execve in sakshi modules"; WARN=1
-          fi
-          if grep -rn '"/etc/' src/ 2>/dev/null; then
-            echo "WARN: hardcoded /etc paths"; WARN=1
-          fi
-          echo "security scan complete (warnings: $WARN)"
+        with:
+          persist-credentials: false
+
+      - name: Scan src/ for unreviewed syscalls, process creation and includes
+        # Until 2.6.1 this job could not fail: it only echoed WARN, looked for
+        # a literal `syscall(59` that sakshi's named consts (2.5.8) can never
+        # be, and dropped any line with a trailing comment. scripts/check.sh's
+        # security gate fails the job on any of:
+        #   - a syscall() whose number is not an allowlisted _SK_SYS_ name, or
+        #     any _SK_SYS_ name outside that list (SYSCALL_ALLOW), so a new
+        #     syscall needs a reviewed edit of the list
+        #   - process creation or shell-out, a hardcoded /etc path, or a
+        #     syscall instruction in inline asm
+        #   - an include other than src/ modules, lib/atomic.cyr, lib/fnptr.cyr
+        # Each rule was shown to fail on a mutant before it was trusted.
+        run: sh scripts/check.sh security
 
   docs:
     name: Documentation
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Check required files
+        # CLAUDE.md § Documentation Structure. CLAUDE.md, CODE_OF_CONDUCT.md
+        # and the roadmap joined the list in 2.6.1.
         run: |
           MISSING=0
-          for f in README.md CHANGELOG.md VERSION CONTRIBUTING.md SECURITY.md LICENSE cyrius.cyml; do
+          for f in README.md CHANGELOG.md CLAUDE.md CODE_OF_CONDUCT.md VERSION CONTRIBUTING.md SECURITY.md LICENSE cyrius.cyml docs/development/roadmap.md; do
             if [ -f "$f" ]; then echo "  OK: $f"
             else echo "  MISSING: $f"; MISSING=1; fi
           done
           exit $MISSING
+
+      - name: src/lib.cyr's Provides block matches src/
+        # The block lists the public API for consumers that include src/lib.cyr.
+        # The 2026-09-07 audit fixed it drifting from the code (SK-2026-05) and
+        # 2.6.0 drifted it again (five fns unlisted), so since 2.6.1 it must
+        # name exactly the `fn sakshi_*` definitions in src/.
+        run: sh scripts/check.sh provides
 
       - name: Verify version consistency
         run: |
@@ -540,5 +552,7 @@ jobs:
               grep -q "^version = \"$VERSION\"" cyrius.cyml || { echo "FAIL: cyrius.cyml version != VERSION ($VERSION)"; exit 1; }
               echo "cyrius.cyml: literal $VERSION"
           fi
+          # An undated `## [X.Y.Z] - Unreleased` heading passes here, as it
+          # must during development; release.yml refuses to tag one.
           grep -q "$VERSION" CHANGELOG.md || { echo "FAIL: version not in changelog"; exit 1; }
           echo "Version consistent across VERSION, cyrius.cyml, CHANGELOG.md"

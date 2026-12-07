@@ -1,10 +1,14 @@
 # Test: the chrome trace sink, Trace Event JSON for chrome://tracing / Perfetto
 # (2.6.0, issue 2026-11-11-no-chrome-trace-export).
 #
-# Writes a trace to /tmp/sakshi_chrome_trace_test.json, reads it back and checks
-# its records byte for byte where they are deterministic. CI's build job also
-# loads the file with Python's json module after `cyrius test`, as a parser that
-# is not this test's.
+# Writes traces, reads them back and checks their records byte for byte where
+# they are deterministic, and that each file is valid UTF-8 and JSON by a check
+# of the test's own. On Linux they go to a per-process path that is removed at
+# the end, so two runs on one host cannot write into each other's trace (2.6.1;
+# until then concurrent runs failed rows at random). The last block writes the
+# trace CI's build job loads with Python's json module, a parser that is not
+# this test's, at the fixed /tmp/sakshi_chrome_trace_test.json; nothing here
+# reads that one back. Other targets use the fixed path throughout.
 
 include "lib/string.cyr"
 include "lib/fmt.cyr"
@@ -13,7 +17,26 @@ include "lib/fnptr.cyr"
 
 include "src/lib.cyr"
 
-var ct_path = "/tmp/sakshi_chrome_trace_test.json";
+# The trace CI loads, and this test's own.
+var ct_ci_path = "/tmp/sakshi_chrome_trace_test.json";
+var ct_path = ct_ci_path;
+#ifdef CYRIUS_TARGET_LINUX
+var ct_pp: u8[64];
+_sk_memcpy(&ct_pp, "/tmp/sakshi_chrome_trace_test.", 30);
+var ct_ppn = _sk_buf_write_number(&ct_pp, 30, 56, sys_getpid());
+_sk_memcpy(&ct_pp + ct_ppn, ".json", 5);
+store8(&ct_pp + ct_ppn + 5, 0);
+ct_path = &ct_pp;
+#endif
+# A second trace, for the park test.
+var ct_path2 = "/tmp/sakshi_chrome_trace_test_b.json";
+#ifdef CYRIUS_TARGET_LINUX
+var ct_pp2: u8[64];
+_sk_memcpy(&ct_pp2, &ct_pp, ct_ppn);
+_sk_memcpy(&ct_pp2 + ct_ppn, ".b.json", 7);
+store8(&ct_pp2 + ct_ppn + 7, 0);
+ct_path2 = &ct_pp2;
+#endif
 
 # The trace, read back.
 var ct_file: u8[8192];
@@ -48,6 +71,208 @@ fn _ct_count(needle, nlen): i64 {
 # Occurrences of the NUL-terminated string s in the trace.
 fn _ct_has(s): i64 {
     return _ct_count(s, strlen(s));
+}
+
+# 1 when buf[0, n) is well-formed UTF-8 (RFC 3629: no overlong form, no
+# surrogate, nothing past U+10FFFF, no sequence cut short).
+fn _u8_valid(buf, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var c = load8(buf + i);
+        var k = 0 - 1;
+        if (c < 0x80) { k = 0; }
+        if (c >= 0xC2 && c <= 0xDF) { k = 1; }
+        if (c >= 0xE0 && c <= 0xEF) { k = 2; }
+        if (c >= 0xF0 && c <= 0xF4) { k = 3; }
+        if (k < 0) { return 0; }
+        if (i + k >= n) { return 0; }
+        var lo = 0x80;
+        var hi = 0xBF;
+        if (c == 0xE0) { lo = 0xA0; }
+        if (c == 0xED) { hi = 0x9F; }
+        if (c == 0xF0) { lo = 0x90; }
+        if (c == 0xF4) { hi = 0x8F; }
+        var j = 1;
+        while (j <= k) {
+            var b = load8(buf + i + j);
+            if (b < lo || b > hi) { return 0; }
+            lo = 0x80;
+            hi = 0xBF;
+            j = j + 1;
+        }
+        i = i + k + 1;
+    }
+    return 1;
+}
+
+# A JSON check of the trace read back (RFC 8259), independent of sakshi's
+# writer. jv_pos walks ct_file; each _jv_* returns 1 when a well-formed value
+# starts at jv_pos, and leaves jv_pos past it.
+var jv_pos: i64 = 0;
+fn _jv_at(): i64 {
+    if (jv_pos >= ct_len) { return 0 - 1; }
+    return load8(&ct_file + jv_pos);
+}
+
+# Skips whitespace; returns the byte after it (-1 at the end).
+fn _jv_ws(): i64 {
+    var c = _jv_at();
+    while (c == 32 || c == 9 || c == 10 || c == 13) {
+        jv_pos = jv_pos + 1;
+        c = _jv_at();
+    }
+    return c;
+}
+
+fn _jv_hex(c): i64 {
+    if (c >= 48 && c <= 57) { return 1; }
+    if (c >= 97 && c <= 102) { return 1; }
+    if (c >= 65 && c <= 70) { return 1; }
+    return 0;
+}
+
+fn _jv_string(): i64 {
+    if (_jv_at() != 34) { return 0; }
+    jv_pos = jv_pos + 1;
+    while (jv_pos < ct_len) {
+        var c = _jv_at();
+        if (c == 34) {
+            jv_pos = jv_pos + 1;
+            return 1;
+        }
+        if (c < 32) { return 0; }
+        if (c == 92) {
+            jv_pos = jv_pos + 1;
+            var e = _jv_at();
+            var ok = 0;
+            if (e == 34 || e == 92 || e == 47 || e == 98 || e == 102) { ok = 1; }
+            if (e == 110 || e == 114 || e == 116) { ok = 1; }
+            if (e == 117) {
+                var k = 1;
+                while (k <= 4) {
+                    if (jv_pos + k >= ct_len) { return 0; }
+                    if (_jv_hex(load8(&ct_file + jv_pos + k)) == 0) { return 0; }
+                    k = k + 1;
+                }
+                jv_pos = jv_pos + 4;
+                ok = 1;
+            }
+            if (ok == 0) { return 0; }
+        }
+        jv_pos = jv_pos + 1;
+    }
+    return 0;
+}
+
+fn _jv_digits(): i64 {
+    var n = 0;
+    var c = _jv_at();
+    while (c >= 48 && c <= 57) {
+        jv_pos = jv_pos + 1;
+        n = n + 1;
+        c = _jv_at();
+    }
+    return n;
+}
+
+fn _jv_number(): i64 {
+    if (_jv_at() == 45) { jv_pos = jv_pos + 1; }
+    if (_jv_at() == 48) {
+        jv_pos = jv_pos + 1;
+    } else {
+        if (_jv_digits() == 0) { return 0; }
+    }
+    if (_jv_at() == 46) {
+        jv_pos = jv_pos + 1;
+        if (_jv_digits() == 0) { return 0; }
+    }
+    var c = _jv_at();
+    if (c == 101 || c == 69) {
+        jv_pos = jv_pos + 1;
+        c = _jv_at();
+        if (c == 43 || c == 45) { jv_pos = jv_pos + 1; }
+        if (_jv_digits() == 0) { return 0; }
+    }
+    return 1;
+}
+
+fn _jv_word(w, n): i64 {
+    if (jv_pos + n > ct_len) { return 0; }
+    if (memeq(&ct_file + jv_pos, w, n) == 0) { return 0; }
+    jv_pos = jv_pos + n;
+    return 1;
+}
+
+fn _jv_value(depth): i64 {
+    if (depth > 32) { return 0; }
+    var c = _jv_ws();
+    if (c == 34) { return _jv_string(); }
+    if (c == 45 || (c >= 48 && c <= 57)) { return _jv_number(); }
+    if (c == 116) { return _jv_word("true", 4); }
+    if (c == 102) { return _jv_word("false", 5); }
+    if (c == 110) { return _jv_word("null", 4); }
+    if (c != 91 && c != 123) { return 0; }
+    var close = c + 2;                  # ] is [ + 2, } is { + 2
+    jv_pos = jv_pos + 1;
+    if (_jv_ws() == close) {
+        jv_pos = jv_pos + 1;
+        return 1;
+    }
+    var more = 1;
+    while (more == 1) {
+        if (c == 123) {
+            _jv_ws();
+            if (_jv_string() == 0) { return 0; }
+            if (_jv_ws() != 58) { return 0; }
+            jv_pos = jv_pos + 1;
+        }
+        if (_jv_value(depth + 1) == 0) { return 0; }
+        var d = _jv_ws();
+        jv_pos = jv_pos + 1;
+        if (d == close) { more = 0; }
+        if (d != close && d != 44) { return 0; }
+    }
+    return 1;
+}
+
+# 1 when the trace read back is valid UTF-8 holding one JSON value and nothing
+# but whitespace around it.
+fn _ct_json(): i64 {
+    if (_u8_valid(&ct_file, ct_len) == 0) { return 0; }
+    jv_pos = 0;
+    if (_jv_value(0) == 0) { return 0; }
+    _jv_ws();
+    if (jv_pos != ct_len) { return 0; }
+    return 1;
+}
+
+# Records whose "ts" is microseconds with exactly three decimals:
+# ,"ts":<digits>.<3 digits>,
+fn _ct_ts_shaped(): i64 {
+    var shaped = 0;
+    var i = 0;
+    while (i + 6 <= ct_len) {
+        if (memeq(&ct_file + i, ",\"ts\":", 6) == 1) {
+            var j = i + 6;
+            var d = 0;
+            while (j < ct_len && load8(&ct_file + j) >= 48 && load8(&ct_file + j) <= 57) {
+                j = j + 1;
+                d = d + 1;
+            }
+            if (d > 0 && j + 5 <= ct_len && load8(&ct_file + j) == 46) {
+                var f = 0;
+                var k = 1;
+                while (k <= 3) {
+                    var fc = load8(&ct_file + j + k);
+                    if (fc >= 48 && fc <= 57) { f = f + 1; }
+                    k = k + 1;
+                }
+                if (f == 3 && load8(&ct_file + j + 4) == 44) { shaped = shaped + 1; }
+            }
+        }
+        i = i + 1;
+    }
+    return shaped;
 }
 
 # The pid every record carries: getpid on Linux, 1 elsewhere.
@@ -107,12 +332,18 @@ sakshi_info("after the close", 15);       # not in the trace
 
 test_group("chrome trace: the file is one JSON array of the records");
 assert_gt(_ct_read(ct_path), 0, "the trace reads back");
-assert_eq(_ct_has("[\n{\"name\":\"solver_step\",\"ph\":\"B\",\"ts\":"), 1, "it opens the array with the first record");
+# 2.6.1: the array opens with a metadata record naming the process, so every
+# event record starts with ",": none has to be written first.
+assert_eq(_ct_has("[\n{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":"), 1,
+  "it opens the array with the process_name metadata record");
+assert_eq(_ct_has("\"args\":{\"name\":\"sakshi\"}},\n{\"name\":\"solver_step\",\"ph\":\"B\",\"ts\":"), 1,
+  "and the first event follows it after a comma");
 assert_eq(load8(&ct_file + ct_len - 4), 125, "the last record ends in }");
 assert_eq(load8(&ct_file + ct_len - 3), 10, "then a newline");
 assert_eq(load8(&ct_file + ct_len - 2), 93, "then ]");
 assert_eq(load8(&ct_file + ct_len - 1), 10, "and a final newline");
-assert_eq(_ct_has("},\n{"), 10, "11 records, 10 separators");
+assert_eq(_ct_has("},\n{"), 11, "the metadata record and 11 events: 11 separators");
+assert_eq(_ct_json(), 1, "and it parses: valid UTF-8 and JSON, by the test's own check");
 assert_eq(_ct_has("\"ph\":\"B\""), 4, "4 B records");
 assert_eq(_ct_has("\"ph\":\"E\""), 4, "4 E records");
 assert_eq(_ct_has("\"ph\":\"i\",\"s\":\"t\""), 3, "3 instants");
@@ -141,6 +372,7 @@ assert_eq(_ct_count(&ct_ids, ct_ids_len), 10, "every record without args ends in
 
 # ts: microseconds with exactly three decimals.
 assert_eq(_ct_has(",\"ts\":"), 11, "every record has a ts");
+assert_eq(_ct_ts_shaped(), 11, "each one microseconds with exactly three decimals");
 
 test_group("chrome trace: long names are cut whole");
 var ct_want[420];
@@ -169,18 +401,174 @@ assert_eq(_ct_has("{\"name\":\"one\",\"ph\":\"E\""), 1, "the second trace holds 
 assert_eq(_ct_has("\"ph\":\"B\""), 0, "and not the first trace's enter");
 assert_eq(load8(&ct_file), 91, "the file starts with [");
 
-# An empty trace is the empty array.
+# An empty trace holds the metadata record alone.
 sakshi_output_chrome_trace(ct_path);
 sakshi_output_chrome_trace_close();
 _ct_read(ct_path);
-assert_eq(ct_len, 5, "an empty trace is [, two newlines and ]");
+assert_eq(_ct_has("\"ph\":\"M\""), 1, "an empty trace holds the metadata record");
+assert_eq(_ct_has("},\n{"), 0, "and nothing after it");
+assert_eq(memeq(&ct_file + ct_len - 4, "}\n]\n", 4), 1, "then the closing ]");
+assert_eq(_ct_json(), 1, "and parses");
 
 test_group("chrome trace: a path that cannot be opened");
 assert_lt(sakshi_output_chrome_trace("/nonexistent-sakshi-dir/t.json"), 0, "returns a negative errno");
 assert_eq(_sk_chrome_fd, 0 - 1, "and leaves no trace open");
 
-# Leave the trace CI loads with json.load in place.
+test_group("chrome trace: bytes that are not UTF-8 become U+FFFD");
+
+# 2.6.1: a name, args key or value is copied as it is only where it is
+# well-formed UTF-8; every byte of an ill-formed sequence is written as \ufffd.
+# Until then any byte >= 0x80 was copied raw, so one stray byte in a logged
+# message (a Latin-1 path, a cut sequence) made the whole trace invalid JSON,
+# and chrome://tracing, Perfetto and json.load refused it. The events go to the
+# ring, so the test's own output stays clean.
+sakshi_output_buffer();
 sakshi_output_chrome_trace(ct_path);
+sakshi_info("a\xFFb", 3);                       # a byte no UTF-8 holds
+sakshi_info("caf\xE9", 4);                      # Latin-1, not UTF-8
+sakshi_info("e\xE2\x82", 3);                    # a sequence cut short
+sakshi_info("\xC0\xAFx", 3);                    # an overlong /
+sakshi_info("\xED\xA0\x80", 3);                 # a surrogate, U+D800
+sakshi_info("\xF5\x80\x80\x80", 4);             # past U+10FFFF
+sakshi_info("caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80", 14);   # well-formed: passes as it is
+sakshi_span_enter("s\xFF", 2);
+sakshi_span_exit();
+sakshi_log_kv(SK_WARN, "kv", 2, "k\xFF", 2, "v\xC0", 2);
+sakshi_output_chrome_trace_close();
+assert_gt(_ct_read(ct_path), 0, "the trace reads back");
+var ct_fffd = _ct_has("{\"name\":\"a\\ufffdb\",\"cat\":\"INFO\"");
+ct_fffd = ct_fffd + _ct_has("{\"name\":\"caf\\ufffd\",\"cat\":\"INFO\"");
+ct_fffd = ct_fffd + _ct_has("{\"name\":\"e\\ufffd\\ufffd\",\"cat\":\"INFO\"");
+ct_fffd = ct_fffd + _ct_has("{\"name\":\"\\ufffd\\ufffdx\",\"cat\":\"INFO\"");
+ct_fffd = ct_fffd + _ct_has("{\"name\":\"\\ufffd\\ufffd\\ufffd\",\"cat\":\"INFO\"");
+ct_fffd = ct_fffd + _ct_has("{\"name\":\"\\ufffd\\ufffd\\ufffd\\ufffd\",\"cat\":\"INFO\"");
+assert_eq(ct_fffd, 6, "each byte of an ill-formed sequence is one \\ufffd, in 6 log names");
+assert_eq(_ct_has("{\"name\":\"s\\ufffd\",\"ph\":\"B\""), 1, "in a span's B record");
+assert_eq(_ct_has("{\"name\":\"s\\ufffd\",\"ph\":\"E\""), 1, "and its E record");
+assert_eq(_ct_has(",\"args\":{\"k\\ufffd\":\"v\\ufffd\"}}"), 1, "and in an args key and value");
+assert_eq(_ct_has("{\"name\":\"caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80\",\"cat\":\"INFO\""), 1,
+  "well-formed 2-, 3- and 4-byte sequences pass as they are");
+assert_eq(_u8_valid(&ct_file, ct_len), 1, "so the file is valid UTF-8");
+assert_eq(_ct_json(), 1, "and valid JSON");
+
+test_group("chrome trace: a kv event's level is clamped to 0-5");
+
+# 2.6.1: sakshi_log_kv takes its level at run time. A level of 10 or 11 wrote a
+# B or E record (with "args", and no partner), and one outside 0-5 otherwise a
+# "cat" of "?????". It is clamped once it passes the filter.
+sakshi_set_level(99);
+sakshi_output_chrome_trace(ct_path);
+sakshi_log_kv(10, "kv ten", 6, "k", 1, "v", 1);
+sakshi_log_kv(0 - 1, "kv minus one", 12, "k", 1, "v", 1);
+sakshi_output_chrome_trace_close();
+sakshi_set_level(SK_INFO);
+sakshi_set_output(SK_OUT_STDERR);
+sakshi_ring_clear();
+_ct_read(ct_path);
+assert_eq(_ct_has("{\"name\":\"kv ten\",\"cat\":\"TRACE\",\"ph\":\"i\",\"s\":\"t\""), 1,
+  "level 10 is an instant at TRACE");
+assert_eq(_ct_has("\"ph\":\"B\""), 0, "not a span's B record");
+assert_eq(_ct_has("{\"name\":\"kv minus one\",\"cat\":\"FATAL\""), 1, "level -1 is FATAL");
+assert_eq(_ct_has("?????"), 0, "and no record has an unknown level");
+assert_eq(_ct_json(), 1, "the trace is valid JSON");
+
+#ifdef CYRIUS_TARGET_LINUX
+#ifdef CYRIUS_ARCH_X86
+test_group("chrome trace: a short write ends the trace");
+
+# 2.6.1: a write the kernel cuts short (a full disk, RLIMIT_FSIZE) left a torn
+# record, and later records and the closing "]" were appended after it. Now the
+# trace takes nothing more after a short write, and close adds no "]" after a
+# cut record; a write that put nothing in the file leaves a shorter, valid
+# array. RLIMIT_FSIZE cuts the writes here, with SIGXFSZ ignored so a write past
+# the limit returns instead of ending the process. x86_64 Linux only, for its
+# syscall numbers: rt_sigaction 13, setrlimit 160 (RLIMIT_FSIZE 1, SIGXFSZ 25).
+var sw_act: u8[32];             # struct sigaction: SIG_IGN, no flags, restorer, mask
+var sw_old: u8[32];
+var sw_lim: u8[16];
+var sw_saved: u8[16];
+store64(&sw_act, 1);
+syscall(13, 25, &sw_act, &sw_old, 8);
+sys_getrlimit(1, &sw_saved);
+fn _sw_limit(n): i64 {
+    store64(&sw_lim, n);
+    store64(&sw_lim + 8, load64(&sw_saved + 8));
+    return syscall(160, 1, &sw_lim);
+}
+sakshi_output_buffer();
+# Cut: the limit lets the first event record in only partly. open has already
+# written "[" and the metadata record (its length depends on the pid and tid
+# digits), so the limit is that size plus 20 bytes.
+sakshi_output_chrome_trace(ct_path);
+var sw_hdr = _ct_read(ct_path);
+var sw_rc = _sw_limit(sw_hdr + 20);
+sakshi_info("a record the file has room for only part of", 44);
+syscall(160, 1, &sw_saved);
+sakshi_info("after the cut", 13);
+sakshi_output_chrome_trace_close();
+assert_eq(sw_rc, 0, "RLIMIT_FSIZE set to the header plus 20 bytes");
+_ct_read(ct_path);
+assert_eq(ct_len, sw_hdr + 20, "the file holds what the kernel took: the header and part of a record");
+assert_eq(_ct_has("after the cut"), 0, "nothing is written after a cut record");
+assert_eq(_ct_has("]"), 0, "nor a closing ] after it");
+# Nothing written: the limit is the file's size, so the first event record's
+# write puts nothing in the file.
+sakshi_output_chrome_trace(ct_path);
+sw_hdr = _ct_read(ct_path);
+_sw_limit(sw_hdr);
+sakshi_info("refused", 7);
+syscall(160, 1, &sw_saved);
+sakshi_info("after the refusal", 17);
+sakshi_output_chrome_trace_close();
+_ct_read(ct_path);
+assert_eq(_ct_has("after the refusal"), 0, "nothing is written after a write that put nothing in");
+assert_eq(ct_len, sw_hdr + 3, "and the trace is the metadata record, then ]");
+assert_eq(_ct_json(), 1, "valid JSON");
+syscall(13, 25, &sw_old, 0, 8);
+sakshi_set_output(SK_OUT_STDERR);
+sakshi_ring_clear();
+#endif
+#endif
+
+#ifndef CYRIUS_TARGET_CX
+test_group("chrome trace: a close its writers outlast parks the trace");
+
+# 2.6.1: close waits (bounded) for writers already in. One still in flight at
+# the bound holds the trace's fd: closing it then would let the kernel hand the
+# number to the next open, and the late record would land there. So the trace
+# is parked, left open and without its "]", and a new trace cannot start until
+# a close or open finds no writer in flight. A writer in flight is simulated by
+# holding _sk_chrome_busy at 1. Not on cx, where the bounded wait is slow.
+sakshi_output_chrome_trace(ct_path);
+sakshi_info("before the park", 15);
+atomic_fetch_add(&_sk_chrome_busy, 1);
+assert_eq(sakshi_output_chrome_trace_close(), 0, "close returns 0");
+assert_eq(_sk_chrome_fd, 0 - 1, "the trace takes no more records");
+assert_gte(_sk_chrome_parked, 0, "but it is parked, its fd still open");
+_ct_read(ct_path);
+assert_eq(_ct_has("before the park"), 1, "it holds its record");
+assert_eq(_ct_has("]"), 0, "and no ] yet");
+assert_eq(sakshi_output_chrome_trace(ct_path2), 0 - 16, "a new trace cannot open while it is parked: EBUSY");
+atomic_fetch_add(&_sk_chrome_busy, 0 - 1);
+assert_gte(sakshi_output_chrome_trace(ct_path2), 0, "once the writer is done, the next open finishes it and opens");
+assert_eq(_sk_chrome_parked, 0 - 1, "nothing is parked");
+_ct_read(ct_path);
+assert_eq(_ct_has("\n]\n"), 1, "the parked trace got its ]");
+assert_eq(_ct_json(), 1, "and parses");
+sakshi_info("in the second trace", 19);
+sakshi_output_chrome_trace_close();
+_ct_read(ct_path2);
+assert_eq(_ct_has("in the second trace"), 1, "the second trace is the open one");
+assert_eq(_ct_json(), 1, "and parses");
+#endif
+
+#ifdef CYRIUS_TARGET_LINUX
+sys_unlink(ct_path);
+sys_unlink(ct_path2);
+#endif
+
+# Leave the trace CI loads with json.load in place, at its fixed path.
+sakshi_output_chrome_trace(ct_ci_path);
 sakshi_span_enter("solver_step", 11);
 sakshi_log_kv(SK_WARN, "residual", 8, "iter", 4, "42", 2);
 sakshi_span_enter(&ct_esc, 8);

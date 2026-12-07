@@ -1,4 +1,4 @@
-# `sakshi_span_enter` / `_exit` take no level and never test one, so a filtered-out debug span costs a clock read and an emit on every call — open
+# `sakshi_span_enter` / `_exit` take no level and never test one, so a filtered-out debug span costs a clock read and an emit on every call
 
 **Status:** ✅ **RESOLVED in sakshi 2.6.0** (cyrius 6.7.18), as proposed below: `sakshi_span_enter_at(level, name,
 name_len)` and `sakshi_span_exit_at(level)`. A span whose level is filtered out returns before the clock read, at the

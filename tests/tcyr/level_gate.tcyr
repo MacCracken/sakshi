@@ -1,10 +1,10 @@
-# Test: compile-time log-level threshold (roadmap #1).
+# Test: compile-time log-level threshold.
 #
 # This unit is compiled with SAKSHI_LEVEL=3 (INFO), so the bodies of
 # sakshi_debug (4) and sakshi_trace (5) must be preprocessed OUT entirely.
 # The runtime level is forced to SK_TRACE (allows every level 0..5), so any
 # missing emission can ONLY be the compile-time `#if SAKSHI_LEVEL >= n` gate —
-# not the runtime `_sk_log` level filter. That isolation is the whole point.
+# not the runtime level filter. That isolation is the whole point.
 #
 # The `#define` must precede the sakshi include so trace.cyr's
 # `#ifndef SAKSHI_LEVEL` default guard keeps this value (instead of 5).

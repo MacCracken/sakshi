@@ -1,0 +1,78 @@
+# Test: sakshi's public constants are ABI values (2.6.1).
+#
+# Every name below is a value on a wire or across an API, so changing one breaks
+# a consumer that compiled against the old value, or a reader of the old bytes:
+#   ERR_CAT_* / ERR_*  the category and code fields of a packed error (README's
+#                      "Error Format" tables).
+#   SK_FATAL..TRACE    the level byte of every ring, atomic ring and UDP event,
+#                      and the decoder's allowlist (0-5, 10, 11, 255).
+#   SK_SPAN_*          the level byte of a span event; the hook's discriminator.
+#   SK_OUT_*           sakshi_set_output's numeric targets.
+#   SK_CLOCK_*         sakshi_clock_init's documented answers.
+#   _SK_BIN_HDR_SIZE   the binary event header, which the META event announces.
+# Until 2.6.1 no test named nine of them, so reordering an enum compiled and
+# passed. `#assert` takes a const expression, enum members included, and a
+# false one stops the build, on every target that builds this file.
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+#assert ERR_CAT_NONE == 0, "ERR_CAT_NONE"
+#assert ERR_CAT_SYSCALL == 1, "ERR_CAT_SYSCALL"
+#assert ERR_CAT_IO == 2, "ERR_CAT_IO"
+#assert ERR_CAT_PARSE == 3, "ERR_CAT_PARSE"
+#assert ERR_CAT_CONFIG == 4, "ERR_CAT_CONFIG"
+#assert ERR_CAT_RUNTIME == 5, "ERR_CAT_RUNTIME"
+#assert ERR_CAT_ALLOC == 6, "ERR_CAT_ALLOC"
+#assert ERR_CAT_NET == 7, "ERR_CAT_NET"
+#assert ERR_CAT_AUTH == 8, "ERR_CAT_AUTH"
+
+#assert ERR_OK == 0, "ERR_OK"
+#assert ERR_UNKNOWN == 1, "ERR_UNKNOWN"
+#assert ERR_INVALID == 2, "ERR_INVALID"
+#assert ERR_NOT_FOUND == 3, "ERR_NOT_FOUND"
+#assert ERR_PERMISSION == 4, "ERR_PERMISSION"
+#assert ERR_TIMEOUT == 5, "ERR_TIMEOUT"
+#assert ERR_OVERFLOW == 6, "ERR_OVERFLOW"
+#assert ERR_BUSY == 7, "ERR_BUSY"
+
+#assert SK_FATAL == 0, "SK_FATAL"
+#assert SK_ERROR == 1, "SK_ERROR"
+#assert SK_WARN == 2, "SK_WARN"
+#assert SK_INFO == 3, "SK_INFO"
+#assert SK_DEBUG == 4, "SK_DEBUG"
+#assert SK_TRACE == 5, "SK_TRACE"
+
+#assert SK_SPAN_ENTER == 10, "SK_SPAN_ENTER"
+#assert SK_SPAN_EXIT == 11, "SK_SPAN_EXIT"
+
+#assert SK_OUT_STDERR == 0, "SK_OUT_STDERR"
+#assert SK_OUT_FILE == 1, "SK_OUT_FILE"
+#assert SK_OUT_BUFFER == 2, "SK_OUT_BUFFER"
+#assert SK_OUT_UDP == 3, "SK_OUT_UDP"
+#assert SK_OUT_HOOK == 4, "SK_OUT_HOOK"
+#assert SK_OUT_ATOMIC_RING == 5, "SK_OUT_ATOMIC_RING"
+
+#assert SK_CLOCK_COUNTER == 0, "SK_CLOCK_COUNTER"
+#assert SK_CLOCK_REFERENCE == 1, "SK_CLOCK_REFERENCE"
+
+#assert _SK_BIN_HDR_SIZE == 12, "_SK_BIN_HDR_SIZE"
+
+test_group("public constants are pinned");
+# The #asserts above are the test; reaching here means every one compiled. Two
+# run-time rows tie the wire to the names: the META event the ring opens with
+# announces the header size, and a logged event carries its level's value.
+var cs_raw: u8[64];
+sakshi_output_buffer();
+sakshi_info("c", 1);
+sakshi_set_output(SK_OUT_STDERR);
+assert_eq(sakshi_ring_read_raw(&cs_raw, 64), 20 + _SK_BIN_HDR_SIZE + 1, "a META event and a 1-byte INFO event");
+assert_eq(load8(&cs_raw + 13), _SK_BIN_HDR_SIZE, "META announces a _SK_BIN_HDR_SIZE-byte header");
+assert_eq(load8(&cs_raw + 20 + 8), SK_INFO, "and sakshi_info writes SK_INFO's value as the level byte");
+sakshi_ring_clear();
+
+var r = assert_summary();

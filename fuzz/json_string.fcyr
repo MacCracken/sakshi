@@ -1,0 +1,437 @@
+# Fuzz: the chrome trace's JSON string writer, _sk_json_string (2.6.1).
+#
+# Every name, args key and args value in a trace goes through it. Random input
+# of five kinds: printable ASCII; escape-heavy (", \, control bytes, DEL);
+# well-formed UTF-8 of 1 to 4 bytes, the boundary code points included;
+# ill-formed sequences (overlong forms, surrogates, code points past U+10FFFF,
+# sequences cut short, stray continuation bytes, bytes C0, C1 and F5-FF) among
+# well-formed ones; and random bytes. Budgets run from 3 to 452 bytes. The
+# rules, checked against a reference model written here from RFC 3629 (UTF-8)
+# and RFC 8259 (JSON), not from sakshi's code:
+#   - nothing is written outside [pos, pos + budget): 32 canary bytes on each
+#     side, and under `cyrius fuzz --poison` the block's redzones;
+#   - the output is JSON string content: no raw control byte or ", each \ escape
+#     well-formed, and the bytes valid UTF-8;
+#   - unescaped, it is the input with each byte of an ill-formed sequence
+#     replaced by U+FFFD (�): whole when that fits the budget, and otherwise
+#     the longest run of whole units that fits budget - 3, then "...".
+# Budgets under 3 are not drawn: the callers pass 400, 64 and 200, and the
+# "..." is written whatever the budget.
+#
+# The input is followed by 4 continuation bytes it does not own, then the
+# block's end: a read past the input takes them as part of a sequence and the
+# output stops matching the reference, and under --poison=ab a read further out
+# changes the output between the two legs. Output is clock-independent: a fixed
+# seed, and a digest of every byte written.
+
+include "lib/alloc.cyr"
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+var fz_seed = 0x0D15EA5E;
+fn _fz_rnd(): i64 {
+    fz_seed = fz_seed * 6364136223846793005 + 1442695040888963407;
+    var r = fz_seed >> 33;
+    if (r < 0) { r = 0 - r; }
+    return r;
+}
+
+var fz_digest = 0;
+fn _fz_mix(v): i64 {
+    fz_digest = (fz_digest ^ v) * 1099511628211;
+    return 0;
+}
+
+# 1 when buf[0, n) is well-formed UTF-8 (RFC 3629).
+fn _fz_utf8(buf, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var c = load8(buf + i);
+        var k = 0 - 1;
+        if (c < 0x80) { k = 0; }
+        if (c >= 0xC2 && c <= 0xDF) { k = 1; }
+        if (c >= 0xE0 && c <= 0xEF) { k = 2; }
+        if (c >= 0xF0 && c <= 0xF4) { k = 3; }
+        if (k < 0) { return 0; }
+        if (i + k >= n) { return 0; }
+        var lo = 0x80;
+        var hi = 0xBF;
+        if (c == 0xE0) { lo = 0xA0; }
+        if (c == 0xED) { hi = 0x9F; }
+        if (c == 0xF0) { lo = 0x90; }
+        if (c == 0xF4) { hi = 0x8F; }
+        var j = 1;
+        while (j <= k) {
+            var b = load8(buf + i + j);
+            if (b < lo || b > hi) { return 0; }
+            lo = 0x80;
+            hi = 0xBF;
+            j = j + 1;
+        }
+        i = i + k + 1;
+    }
+    return 1;
+}
+
+# Writes code point cp as UTF-8 at p; returns its length.
+fn _fz_put_cp(p, cp): i64 {
+    if (cp < 0x80) {
+        store8(p, cp);
+        return 1;
+    }
+    if (cp < 0x800) {
+        store8(p, 0xC0 | (cp >> 6));
+        store8(p + 1, 0x80 | (cp & 63));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        store8(p, 0xE0 | (cp >> 12));
+        store8(p + 1, 0x80 | ((cp >> 6) & 63));
+        store8(p + 2, 0x80 | (cp & 63));
+        return 3;
+    }
+    store8(p, 0xF0 | (cp >> 18));
+    store8(p + 1, 0x80 | ((cp >> 12) & 63));
+    store8(p + 2, 0x80 | ((cp >> 6) & 63));
+    store8(p + 3, 0x80 | (cp & 63));
+    return 4;
+}
+
+# The reference model. The length of the well-formed sequence that starts at
+# s[i] (1 for an ASCII byte), or 0 when s[i] starts none: decode the code point
+# its lead byte announces, then require continuation bytes, the shortest form,
+# no surrogate and nothing past U+10FFFF.
+fn _rf_seq(s, i, slen): i64 {
+    var c = load8(s + i);
+    if (c < 0x80) { return 1; }
+    var n = 0;
+    var cp = 0;
+    if ((c & 0xE0) == 0xC0) {
+        n = 2;
+        cp = c & 31;
+    }
+    if ((c & 0xF0) == 0xE0) {
+        n = 3;
+        cp = c & 15;
+    }
+    if ((c & 0xF8) == 0xF0) {
+        n = 4;
+        cp = c & 7;
+    }
+    if (n == 0) { return 0; }
+    if (i + n > slen) { return 0; }
+    var k = 1;
+    while (k < n) {
+        var b = load8(s + i + k);
+        if ((b & 0xC0) != 0x80) { return 0; }
+        cp = (cp << 6) | (b & 63);
+        k = k + 1;
+    }
+    if (n == 2 && cp < 0x80) { return 0; }
+    if (n == 3 && cp < 0x800) { return 0; }
+    if (n == 4 && cp < 0x10000) { return 0; }
+    if (cp >= 0xD800 && cp <= 0xDFFF) { return 0; }
+    if (cp > 0x10FFFF) { return 0; }
+    return n;
+}
+
+# Bytes a unit takes escaped: for an ASCII byte its JSON escape (\" \\ \n \r \t
+# are 2, another control byte \u00XX is 6), a well-formed sequence its own
+# length, and a byte of an ill-formed one �, 6.
+fn _rf_width(s, i, n): i64 {
+    if (n == 0) { return 6; }
+    if (n > 1) { return n; }
+    var c = load8(s + i);
+    if (c == 34 || c == 92 || c == 10 || c == 13 || c == 9) { return 2; }
+    if (c < 32) { return 6; }
+    return 1;
+}
+
+# Unescapes JSON string content out[0, n) into u, refusing anything that is not
+# JSON string content: returns the length, or a negative code.
+fn _fz_unescape(out, n, u): i64 {
+    var i = 0;
+    var w = 0;
+    while (i < n) {
+        var c = load8(out + i);
+        if (c < 32) { return 0 - 1; }
+        if (c == 34) { return 0 - 2; }
+        if (c != 92) {
+            store8(u + w, c);
+            w = w + 1;
+            i = i + 1;
+        }
+        if (c == 92) {
+            if (i + 1 >= n) { return 0 - 3; }
+            var e = load8(out + i + 1);
+            var v = 0 - 1;
+            if (e == 34) { v = 34; }
+            if (e == 92) { v = 92; }
+            if (e == 47) { v = 47; }
+            if (e == 98) { v = 8; }
+            if (e == 102) { v = 12; }
+            if (e == 110) { v = 10; }
+            if (e == 114) { v = 13; }
+            if (e == 116) { v = 9; }
+            if (v >= 0) {
+                store8(u + w, v);
+                w = w + 1;
+                i = i + 2;
+            }
+            if (v < 0) {
+                if (e != 117) { return 0 - 4; }
+                if (i + 6 > n) { return 0 - 5; }
+                var cp = 0;
+                var k = 2;
+                while (k < 6) {
+                    var h = load8(out + i + k);
+                    var d = 0 - 1;
+                    if (h >= 48 && h <= 57) { d = h - 48; }
+                    if (h >= 97 && h <= 102) { d = h - 87; }
+                    if (h >= 65 && h <= 70) { d = h - 55; }
+                    if (d < 0) { return 0 - 6; }
+                    cp = cp * 16 + d;
+                    k = k + 1;
+                }
+                if (cp >= 0xD800 && cp <= 0xDFFF) { return 0 - 7; }
+                w = w + _fz_put_cp(u + w, cp);
+                i = i + 6;
+            }
+        }
+    }
+    return w;
+}
+
+# One string. Returns a failure code, or 0.
+fn _fz_one(): i64 {
+    var slen = _fz_rnd() % 520;
+    # The input, then 4 continuation bytes it does not own: a read past its end
+    # takes them as the rest of a sequence, and the output then differs from the
+    # reference in every mode. Further out, --poison=ab's redzones do the same.
+    var s = alloc(slen + 4);
+    var tb = 0;
+    while (tb < 4) {
+        store8(s + slen + tb, 0xBF);
+        tb = tb + 1;
+    }
+    var kind = _fz_rnd() % 5;
+    var i = 0;
+    while (i < slen) {
+        var c = _fz_rnd() % 256;
+        if (kind == 0) { c = 32 + _fz_rnd() % 95; }
+        if (kind == 1) {
+            var e = _fz_rnd() % 7;
+            c = 97;
+            if (e == 0) { c = 34; }
+            if (e == 1) { c = 92; }
+            if (e == 2) { c = _fz_rnd() % 32; }
+            if (e == 3) { c = 127; }
+        }
+        if (kind == 2 || kind == 3) {
+            # A well-formed code point, at a length boundary one time in four.
+            var cp = 0;
+            var r = _fz_rnd() % 4;
+            if (r == 0) { cp = _fz_rnd() % 0x80; }
+            if (r == 1) { cp = 0x80 + _fz_rnd() % 0x780; }
+            if (r == 2) {
+                cp = 0x800 + _fz_rnd() % 0xF800;
+                if (cp >= 0xD800 && cp <= 0xDFFF) { cp = 0xFFFD; }
+            }
+            if (r == 3) { cp = 0x10000 + _fz_rnd() % 0x100000; }
+            if (_fz_rnd() % 4 == 0) {
+                var edge = _fz_rnd() % 8;
+                if (edge == 0) { cp = 0x7F; }
+                if (edge == 1) { cp = 0x80; }
+                if (edge == 2) { cp = 0x7FF; }
+                if (edge == 3) { cp = 0x800; }
+                if (edge == 4) { cp = 0xFFFF; }
+                if (edge == 5) { cp = 0x10000; }
+                if (edge == 6) { cp = 0x10FFFF; }
+                if (edge == 7) { cp = 0xD7FF; }
+            }
+            var tmp: u8[8];
+            var tl = _fz_put_cp(&tmp, cp);
+            if (kind == 3 && _fz_rnd() % 3 == 0) {
+                # Ill-formed: one of the classic shapes.
+                var bad = _fz_rnd() % 9;
+                tl = 2;
+                if (bad == 0) {
+                    store8(&tmp, 0xC0 + _fz_rnd() % 2);
+                    store8(&tmp + 1, 0x80 + _fz_rnd() % 64);
+                }
+                if (bad == 1) {
+                    store8(&tmp, 0xE0);
+                    store8(&tmp + 1, 0x80 + _fz_rnd() % 32);
+                    store8(&tmp + 2, 0x80);
+                    tl = 3;
+                }
+                if (bad == 2) {
+                    store8(&tmp, 0xED);
+                    store8(&tmp + 1, 0xA0 + _fz_rnd() % 32);
+                    store8(&tmp + 2, 0x80 + _fz_rnd() % 64);
+                    tl = 3;
+                }
+                if (bad == 3) {
+                    store8(&tmp, 0xF0);
+                    store8(&tmp + 1, 0x80 + _fz_rnd() % 16);
+                    store8(&tmp + 2, 0x80);
+                    store8(&tmp + 3, 0x80);
+                    tl = 4;
+                }
+                if (bad == 4) {
+                    store8(&tmp, 0xF4);
+                    store8(&tmp + 1, 0x90 + _fz_rnd() % 48);
+                    store8(&tmp + 2, 0x80);
+                    store8(&tmp + 3, 0x80);
+                    tl = 4;
+                }
+                if (bad == 5) {
+                    store8(&tmp, 0xF5 + _fz_rnd() % 11);
+                    tl = 1;
+                }
+                if (bad == 6) {
+                    store8(&tmp, 0x80 + _fz_rnd() % 64);
+                    tl = 1;
+                }
+                if (bad == 7) {
+                    store8(&tmp, 0xE2);
+                    store8(&tmp + 1, 0x82);
+                }
+                if (bad == 8) {
+                    store8(&tmp, 0xF0 + _fz_rnd() % 4);
+                    store8(&tmp + 1, 0x90);
+                    store8(&tmp + 2, 0x80);
+                    tl = 3;
+                }
+            }
+            # A sequence the string's end cuts is ill-formed input too.
+            var t = 0;
+            while (t < tl && i < slen) {
+                store8(s + i, load8(&tmp + t));
+                i = i + 1;
+                t = t + 1;
+            }
+            continue;
+        }
+        store8(s + i, c);
+        i = i + 1;
+    }
+
+    # The reference: the units, their escaped widths, and the unescaped text.
+    var ref = alloc(slen * 3 + 8);
+    var rlen = 0;
+    var need = 0;
+    var i2 = 0;
+    while (i2 < slen) {
+        var n = _rf_seq(s, i2, slen);
+        need = need + _rf_width(s, i2, n);
+        if (n == 0) {
+            rlen = rlen + _fz_put_cp(ref + rlen, 0xFFFD);
+            i2 = i2 + 1;
+        }
+        if (n > 0) {
+            _sk_memcpy(ref + rlen, s + i2, n);
+            rlen = rlen + n;
+            i2 = i2 + n;
+        }
+    }
+
+    var budget = 3 + _fz_rnd() % 450;
+    var pos = _fz_rnd() % 8;
+    var blk = alloc(32 + pos + budget + 32);
+    var g = 0;
+    while (g < 32 + pos + budget + 32) {
+        store8(blk + g, 0xEE);
+        g = g + 1;
+    }
+    var buf = blk + 32;
+    var end = _sk_json_string(buf, pos, s, slen, budget);
+    var out = buf + pos;
+    var on = end - pos;
+    g = 0;
+    while (g < 32) {
+        if (load8(blk + g) != 0xEE) { return 1; }
+        if (load8(buf + pos + budget + g) != 0xEE) { return 1; }
+        g = g + 1;
+    }
+    g = 0;
+    while (g < pos) {
+        if (load8(buf + g) != 0xEE) { return 2; }
+        g = g + 1;
+    }
+    if (on < 0 || on > budget) { return 3; }
+    if (_fz_utf8(out, on) == 0) { return 4; }
+    var u = alloc(on * 3 + 8);
+    if (need <= budget) {
+        # Whole: unescaped, exactly the reference, in exactly `need` bytes.
+        if (on != need) { return 5; }
+        if (_fz_unescape(out, on, u) != rlen) { return 6; }
+        if (memeq(u, ref, rlen) == 0) { return 7; }
+    }
+    if (need > budget) {
+        # Cut: the longest run of whole units that fits budget - 3, then "...".
+        var want = 0;
+        var keep = 0;
+        var i3 = 0;
+        while (i3 < slen) {
+            var n3 = _rf_seq(s, i3, slen);
+            var w3 = _rf_width(s, i3, n3);
+            if (want + w3 > budget - 3) { break; }
+            want = want + w3;
+            if (n3 == 0) {
+                keep = keep + 3;
+                i3 = i3 + 1;
+            }
+            if (n3 > 0) {
+                keep = keep + n3;
+                i3 = i3 + n3;
+            }
+        }
+        if (on != want + 3) { return 8; }
+        if (memeq(out + on - 3, "...", 3) == 0) { return 9; }
+        if (_fz_unescape(out, on - 3, u) != keep) { return 10; }
+        if (memeq(u, ref, keep) == 0) { return 11; }
+    }
+    _fz_mix(on);
+    g = 0;
+    while (g < on) {
+        _fz_mix(load8(out + g));
+        g = g + 1;
+    }
+    return 0;
+}
+
+alloc_init();
+var fz_it = 0;
+var fz_fail = 0;
+while (fz_it < 30000) {
+    var f = _fz_one();
+    if (f != 0) {
+        syscall(SYS_WRITE, 1, "FAIL iteration ", 15);
+        fmt_int(fz_it);
+        syscall(SYS_WRITE, 1, " code ", 6);
+        fmt_int(f);
+        syscall(SYS_WRITE, 1, "\n", 1);
+        fz_fail = 1;
+        break;
+    }
+    # Under --poison, check every block of this iteration before the reset
+    # forgets them.
+    #ifdef CYRIUS_POISON
+    if (poison_sweep() != 0) {
+        fz_fail = 1;
+        break;
+    }
+    #endif
+    alloc_reset();
+    fz_it = fz_it + 1;
+}
+syscall(SYS_WRITE, 1, "sakshi json_string: ", 20);
+fmt_int(fz_it);
+syscall(SYS_WRITE, 1, " strings, digest ", 17);
+fmt_int(fz_digest);
+syscall(SYS_WRITE, 1, "\n", 1);
+syscall(SYS_EXIT, fz_fail);

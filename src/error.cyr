@@ -2,6 +2,12 @@
 # Format: [63:32 context] [31:16 category] [15:0 error code]
 # Context: source location hash, span depth, or caller-defined value.
 # Zero allocation. Single OR + shift to create, single AND + shift to extract.
+#
+# Nothing is range-checked: each field keeps the low bits of its argument (code
+# and category modulo 65536, context modulo 2^32). A code of 65536 or more
+# therefore wraps: 0x10005 reads back as ERR_TIMEOUT, and 0x10000 with
+# ERR_CAT_NONE and no context packs to 0, which sakshi_is_ok calls success. Map
+# a foreign code into 0..0xFFFF before packing it.
 
 # Error categories
 enum ErrCat {
@@ -34,7 +40,11 @@ fn sakshi_err_new(code, category): i64 {
 }
 
 # Pack an error code + category + context into a single i64
-# context: 32-bit value stored in upper bits (source hash, span ID, etc.)
+# context: 32-bit value stored in upper bits (source hash, span ID, etc.). Its
+# low 32 bits are kept and sakshi_err_context reads them back unsigned, so -2
+# comes back as 0xFFFFFFFE. A context of 0x80000000 or more makes the packed
+# value negative: test it with sakshi_is_err / sakshi_is_ok, never with a sign
+# compare.
 fn sakshi_err_with_ctx(code, category, context): i64 {
     return ((context & 0xFFFFFFFF) << 32) | ((category & 0xFFFF) << 16) | (code & 0xFFFF);
 }

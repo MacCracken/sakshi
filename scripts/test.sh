@@ -1,7 +1,10 @@
 #!/bin/sh
 set -eu
 
-# Run sakshi test suite via cyrius test (auto-discovers .tcyr files)
+# Run sakshi's test suite: every tests/tcyr/*.tcyr through `cyrius test`, then
+# the raw include of dist/sakshi.cyr built with nothing prepended.
+# scripts/check.sh runs this as its `test` gate, which is how CI's build job
+# runs it. The full local mirror of CI is `sh scripts/check.sh`.
 
 if [ -n "${CYRIUS:-}" ]; then
   CYRIUS="$CYRIUS"
@@ -20,7 +23,8 @@ echo "=== sakshi test suite ==="
 
 # The raw-include test again, built with NO auto-prepend: `cyrius test` supplies
 # the [deps] stdlib, which masks a bundle missing its requires block. See the
-# header of tests/tcyr/raw_include.tcyr. Matches CI.
+# header of tests/tcyr/raw_include.tcyr. CI runs this same build, through
+# check.sh.
 echo "=== raw include of dist/sakshi.cyr (no auto-prepend) ==="
 mkdir -p build
 "$CYRIUS" build --no-deps tests/tcyr/raw_include.tcyr build/raw_include

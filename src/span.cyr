@@ -1,6 +1,8 @@
 # span.cyr — enter/exit function tracking with timing
 # Uses _sk_now_ns() from clock.cyr for nanosecond precision (cycle-counter backed since v2.2.0).
-# Routes through _sk_emit_span: binary for buffer/UDP, text for stderr/file.
+# Routes through _sk_emit_span: binary for the ring, atomic ring and UDP, the
+# unformatted fields for the hook, text for stderr and file, plus a B / E record
+# when a chrome trace is open.
 # Fixed-depth span stack — no heap allocation.
 # Depends: clock.cyr, format.cyr, output.cyr, trace.cyr (included via lib.cyr)
 #
@@ -69,6 +71,13 @@ var _sk_span_skipped: u8[136];
 #
 # The warning is ONE-SHOT — a saturated stack means the next call saturates
 # too, and a warning per call would be its own log storm.
+#
+# `name` is not copied. sakshi keeps the pointer and reads the bytes again at
+# the matching exit, for the EXIT line, the hook, the ring, UDP and the chrome
+# E record. Pass a literal, a global, or a buffer in the function that holds the
+# span (closed with defer), and do not change it until that exit: a name built
+# in a helper's local buffer is gone by then, and the EXIT record would carry
+# whatever reused those stack bytes.
 fn sakshi_span_enter(name, name_len): i64 {
     # Lower-bound guard. `offset` below is `_sk_span_depth * 24`, and the three
     # store64s write 24 bytes there — so a NEGATIVE depth writes BEFORE
@@ -80,9 +89,13 @@ fn sakshi_span_enter(name, name_len): i64 {
     # refuses to go below 0 — so reaching this means either memory corruption
     # or sakshi_span_exit called from two threads at once, which the
     # single-threaded contract forbids but cannot enforce. Recover to a sane
-    # stack rather than scribbling outside it.
-    if (_sk_span_depth < 0) { _sk_span_depth = 0; }
-    if (_sk_span_depth >= _SK_MAX_SPANS) {
+    # stack rather than scribbling outside it. The depth is read ONCE (2.6.1):
+    # a guard on one read and an index from another let a second thread's store
+    # between them index outside the stack, so every index below comes from d.
+    # What the stack then holds is still undefined; where it is written is not.
+    var d = _sk_span_depth;
+    if (d < 0) { d = 0; }
+    if (d >= _SK_MAX_SPANS) {
         _sk_spans_dropped = _sk_spans_dropped + 1;
         if (_sk_spans_dropped == 1) {
             sakshi_warn("sakshi: span stack full (16) - spans dropped; check for unbalanced sakshi_span_enter", 84);
@@ -90,13 +103,13 @@ fn sakshi_span_enter(name, name_len): i64 {
         return _sk_spans_dropped;
     }
     var ts = _sk_now_ns();
-    var offset = _sk_span_depth * 24;
+    var offset = d * 24;
     store64(&_sk_span_stack + offset, name);
     store64(&_sk_span_stack + offset + 8, name_len);
     store64(&_sk_span_stack + offset + 16, ts);
-    _sk_span_depth = _sk_span_depth + 1;
+    _sk_span_depth = d + 1;
 
-    _sk_emit_span(ts, SK_SPAN_ENTER, "ENTER", 5, name, name_len, 0);
+    _sk_emit_span(ts, SK_SPAN_ENTER, name, name_len, 0);
     return 0;
 }
 
@@ -111,21 +124,24 @@ fn sakshi_span_exit(): i64 {
     # single-threaded contract the library cannot enforce. Without it a depth of
     # 17 makes offset (17-1)*24 = 384, one entry PAST the 384-byte stack, and the
     # three loads below would take a name pointer and length from the globals
-    # that follow it and hand them to the formatter to dereference.
-    if (_sk_span_depth > _SK_MAX_SPANS) { _sk_span_depth = _SK_MAX_SPANS; }
-    if (_sk_span_depth <= 0) { return 0; }
+    # that follow it and hand them to the formatter to dereference. Read once,
+    # as in sakshi_span_enter, so the clamp holds for every index below.
+    var d = _sk_span_depth;
+    if (d > _SK_MAX_SPANS) { d = _SK_MAX_SPANS; }
+    if (d <= 0) { return 0; }
     # Level-gated spans skipped inside the one being popped are closed by now in
     # balanced use; zero their count so the next push at this depth starts clean.
-    store64(&_sk_span_skipped + _sk_span_depth * 8, 0);
-    _sk_span_depth = _sk_span_depth - 1;
-    var offset = _sk_span_depth * 24;
+    store64(&_sk_span_skipped + d * 8, 0);
+    d = d - 1;
+    _sk_span_depth = d;
+    var offset = d * 24;
     var name = load64(&_sk_span_stack + offset);
     var name_len = load64(&_sk_span_stack + offset + 8);
     var start = load64(&_sk_span_stack + offset + 16);
     var ts = _sk_now_ns();
     var elapsed = ts - start;
 
-    _sk_emit_span(ts, SK_SPAN_EXIT, "EXIT", 4, name, name_len, elapsed);
+    _sk_emit_span(ts, SK_SPAN_EXIT, name, name_len, elapsed);
     return elapsed;
 }
 
@@ -158,16 +174,16 @@ fn sakshi_span_exit(): i64 {
 # The gate and the skip record are written out here and in sakshi_span_exit_at
 # rather than called: a filtered-out pair then makes no call beyond the two
 # public ones. Keep the two gates identical, or an exit would undo what its
-# enter did not.
+# enter did not. `name` is borrowed until the exit, as for sakshi_span_enter.
 fn sakshi_span_enter_at(level, name, name_len): i64 {
     # Compiled out: `#define SAKSHI_LEVEL` or a SAKSHI_DISABLE_<LEVEL> flag
     # (trace.cyr's _SK_LEVEL_CEIL, _SK_LEVEL_OFF). Nothing to record.
     if (level > _SK_LEVEL_CEIL) { return 0; }
-    if (_SK_LEVEL_OFF != 0) {
-        if (level >= 0) {
-            if (((_SK_LEVEL_OFF >> level) & 1) != 0) { return 0; }
-        }
+    #ifdef _SK_ANY_OFF
+    if (level >= 0) {
+        if (((_SK_LEVEL_OFF >> level) & 1) != 0) { return 0; }
     }
+    #endif
     var dropped = 0;
     if (level <= _sk_log_level) {
         dropped = sakshi_span_enter(name, name_len);
@@ -192,11 +208,11 @@ fn sakshi_span_enter_at(level, name, name_len): i64 {
 fn sakshi_span_exit_at(level): i64 {
     # The same compile-time gate as sakshi_span_enter_at.
     if (level > _SK_LEVEL_CEIL) { return 0; }
-    if (_SK_LEVEL_OFF != 0) {
-        if (level >= 0) {
-            if (((_SK_LEVEL_OFF >> level) & 1) != 0) { return 0; }
-        }
+    #ifdef _SK_ANY_OFF
+    if (level >= 0) {
+        if (((_SK_LEVEL_OFF >> level) & 1) != 0) { return 0; }
     }
+    #endif
     var d = _sk_span_depth;
     if (d < 0) { d = 0; }
     if (d > _SK_MAX_SPANS) { d = _SK_MAX_SPANS; }

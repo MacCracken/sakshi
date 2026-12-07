@@ -1,5 +1,8 @@
 # Bench: sakshi core operations
-# Measures: error packing, trace emit, log level filtering
+# Measures: error packing, trace emit, log level filtering, spans, the hook,
+# sakshi_log_kv, the ring writers, the clock (the counter and the reference
+# clock), formatting alone, and a span pair with a chrome trace open.
+# CI's bench CSV keys on the row names, so a row is renamed only deliberately.
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/alloc.cyr"
@@ -154,6 +157,29 @@ fn bench_clock_now_ticks() {
     return 0;
 }
 
+# The reference clock (2.6.1 row): what every event pays where sakshi installs
+# no counter scale, a clock_gettime syscall rather than rdtsc and a multiply. An
+# x86 host without an invariant TSC takes this path since 2.6.0, and cx and
+# AGNOS by design. Run with the scale saved, set to 0 and restored, as the
+# calibration-failure test forces it.
+var _bench_saved_scale: i64 = 0;
+
+fn bench_timestamp_reference() {
+    var t = _sk_now_ns();
+    return 0;
+}
+
+# ================================================================
+# Formatting alone (2.6.1 row): trace_info without the write to /dev/null,
+# which is the kernel's cost, not sakshi's.
+# ================================================================
+var _bench_line: u8[256];
+
+fn bench_fmt_line() {
+    _sk_fmt_line(&_bench_line, 256, 1234567890123, "INFO", 4, "bench msg", 9);
+    return 0;
+}
+
 # ================================================================
 # Run benchmarks
 # ================================================================
@@ -249,7 +275,27 @@ var b13 = bench_new("span_cycle_ring");
 bench_run_batch(b13, &bench_span_cycle, 10000, 100);
 bench_report(b13);
 sakshi_ring_clear();
+
+# span_cycle_ring with a chrome trace open (2.6.1 row): the same pair plus a B
+# and an E record, each a gettid and a write, here to /dev/null.
+sakshi_output_chrome_trace("/dev/null");
+var b14 = bench_new("span_cycle_chrome");
+bench_run_batch(b14, &bench_span_cycle, 10000, 100);
+bench_report(b14);
+sakshi_output_chrome_trace_close();
+sakshi_ring_clear();
 if (devnull >= 0) { sakshi_set_output_fd(devnull); }
+
+var b15 = bench_new("fmt_line");
+bench_run_batch(b15, &bench_fmt_line, 10000, 100);
+bench_report(b15);
+
+_bench_saved_scale = _sk_tsc_scale;
+_sk_tsc_scale = 0;
+var b16 = bench_new("timestamp_reference");
+bench_run_batch(b16, &bench_timestamp_reference, 10000, 100);
+_sk_tsc_scale = _bench_saved_scale;
+bench_report(b16);
 
 # Cleanup
 if (devnull >= 0) { syscall(_SK_SYS_CLOSE, devnull); }

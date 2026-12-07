@@ -5,6 +5,391 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.1] - 2026-12-07
+
+Patch release: a P(-1) pass over all of sakshi, covering audit, hardening, optimisation and repairs. Nine reviewers
+each took one lens. They filed 121 findings, and an adversarial verifier confirmed 85 of them. This release fixes the
+patch-scope ones. The rest (new API, or a change to output a correct program sees) are on the roadmap, sorted by
+release. No public function is added, removed or changes its signature. The output a correct single-threaded program
+sees is byte-identical to 2.6.0's, with two exceptions:
+- a line cut at the buffer's end no longer ends inside a UTF-8 sequence;
+- a chrome trace now opens with a `process_name` metadata record, which is what makes it safe under threads.
+
+### Security
+
+See [`docs/audit/2026-12-07-2.6.1-audit.md`](docs/audit/2026-12-07-2.6.1-audit.md).
+
+- **Fixed, MEDIUM:**
+  - SK-2026-12-06: closing a chrome trace while other threads log could call address 0, or write records into a
+    reused fd.
+  - SK-2026-12-07: concurrent log events could leave the trace invalid JSON.
+  - SK-2026-12-08: the log file, the trace and the UDP socket were inherited across `exec` (CWE-403).
+  - SK-2026-12-09: on AGNOS the file target overwrote the previous run's log.
+  - SK-2026-12-10: a hook that logs recursed until the stack overflowed.
+  - SK-2026-12-11: threads' coinciding first events could leave the clock seconds ahead.
+  - SK-2026-12-12: a signal during calibration installed a frequency off by up to 20%.
+- **Fixed, LOW:** SK-2026-12-13 to -17 and -20 to -23. The last two are CI and the release workflow: the installer
+  came from cyrius's `main` with a write token in reach, and no release since 2.0.0 had its checksums attached.
+- **Documented:**
+  - SK-2026-12-03 is re-rated MEDIUM. Under journald, a NUL or newline in a logged message, followed by `<N>`, forges a
+    separate record at a chosen priority. Escaping control bytes changes the output, so it leads 2.7.0.
+  - SK-2026-12-18: span names are borrowed until the exit.
+  - SK-2026-12-19: error fields are masked, not clamped.
+
+### Fixed — the chrome trace with threads
+
+- **No record has to come first.** 2.6.0 wrote its first record without a `,` and numbered the records in the order
+  their writers reached an atomic counter. But records reach the file in the order of their `write`s, so when a later
+  one got there first, the file began `[\n,` and later held `}{`. That broke 3 to 7 of 200 traces opened under 4
+  logging threads.
+  - A trace now opens with a `process_name` metadata record (`"ph":"M"`, `"args":{"name":"sakshi"}`), written with the
+    `[`. Every event record then starts with `,`.
+  - The counter and any wait on another record are gone. A first version of this fix had event records wait, with a
+    bound, for record 0. Under a SCHED_FIFO logger that wait inverted priority: up to 61 ms per log call. A signal
+    handler that logs while its own thread held record 0 could livelock the program.
+  - This is the release's one change to the trace's output. Viewers show the record as the process's label.
+- **Close while threads log.**
+  - Every emit site reads the writer pointer, and the hook pointer, once. 2.6.0 read it twice, so a close in between
+    made the logging thread call address 0.
+  - Writers count themselves in `_sk_chrome_busy`, and close waits for them, with a bound, before it writes `]` and
+    closes the file.
+  - **Parking.** If a writer is still in flight at the bound, the trace is left open and without its `]`, so the late
+    record lands in its own file, never in whatever the kernel would hand the next open. The next close or open
+    finishes it. Until then `sakshi_output_chrome_trace` returns -16 (EBUSY).
+    - Before parking, the bound's expiry wrote `]` and closed the fd anyway. A higher-priority closer on the writer's
+      CPU, or a writer stalled on a page fault, then sent records, message text included, into the next file opened.
+  - 300,000 open/close cycles under 3 logging threads: no crash, nothing after `]`, nothing in a file opened right
+    after a close, on x86_64 and aarch64.
+- **A short write ends the trace.** Full disk or `RLIMIT_FSIZE`: the trace takes nothing more, and close adds no `]`
+  after a cut record, so the file stays a prefix Perfetto opens. [2.6.0] said records "never tear". That holds
+  between threads, not for a short write.
+- **A byte that is not UTF-8 no longer breaks the file.** Names, args keys and values are checked against RFC 3629.
+  Any other byte >= 0x80 is written as `�`, and a cut never falls inside a sequence. 300,000 random valid strings
+  give byte-identical output to 2.6.0, and 30,000 random byte strings all parse as strict JSON.
+
+### Fixed — other
+
+- **A subscriber hook that logs no longer recurses**, in a single-threaded program. An event a hook raises itself,
+  from a log call or a span in the subscriber, is written to stderr instead of being handed back to the hook. Before,
+  the first event overflowed the stack.
+  - The guard is one flag for the process, so it applies only until the program starts a thread (the stdlib's
+    `_threads_active`).
+  - After that, every thread's event goes to the hook as in 2.6.0, and a hook that logs must guard itself. A
+    process-wide flag would otherwise turn another thread's event, raised while one thread is inside the hook, into a
+    stderr line. agnosai calls the hook that way from worker threads.
+- **The clock with threads.**
+  - The lazy setup is claimed with `atomic_cas`, so it runs once even when several threads' first events coincide.
+  - The calibration is published offset first, then the scale. Before, a reader between the two stores could get
+    counter time since the counter's origin, which here was 11-14 s ahead, and a second setup racing the first kept
+    that lead for good.
+  - In 300 trials, no process ended up more than 1 s off the reference.
+- **A calibration window cut short is measured again.** `nanosleep` returns `EINTR` when a handled signal arrives, and
+  is never restarted after a handler. So one SIGALRM or SIGCHLD during the first event's 10 ms window calibrated the
+  counter over microseconds. A window shorter than 5 ms is now measured again. With the signal landing inside the
+  window, drift over 1 s is 13 ppm.
+- **Close-on-exec.** The file target and the chrome trace open with `O_CLOEXEC`, and the UDP socket with
+  `SOCK_CLOEXEC`. The per-target flags (`_SK_O_LOG`, `_SK_O_TRACE`) now live in `syscalls.cyr`. An exec'd child no
+  longer holds a write fd on the log. `dup2` onto a chosen fd still works.
+- **AGNOS appends.** No AGNOS backend honours `AO_APPEND`, so each restart overwrote the last run's log from byte 0.
+  `_sk_open` now seeks to the end after an append-open, as `lib/io.cyr`'s `file_append_locked` does.
+- **AGNOS `sakshi_clock_recalibrate` returns 0**, as on cx. It used to return a "1 Hz" sentinel, contradicting its
+  doc and `sakshi_clock_init`'s `SK_CLOCK_REFERENCE`.
+- **`sakshi_log_kv` clamps its level to `SK_FATAL..SK_TRACE`.**
+  - A negative level passed every runtime filter. The binary targets keep one byte of it, so -1 was stored as
+    sakshi's META record and 10 / 11 as span records.
+  - Which events pass is unchanged.
+  - Its loss count no longer goes down for a negative length.
+- **`_sk_log` clamps the same way.** sakshi's own level fns no longer call it, but downstream code does: about 30
+  files across the ecosystem.
+- **`sakshi_ring_read_raw` / `sakshi_aring_read_raw` with a negative `max_len` return 0.** They read nothing, as
+  before, but they returned the negative `max_len` itself as the byte count.
+- **`sakshi_set_emit_hook(0)` returns -3** (no hook installed, events discarded), the code `sakshi_set_output` gives for
+  the same state. The switch is still made.
+- **The span stack reads its depth once per call.** The guards checked one read and indexed with another, so the
+  concurrent misuse they exist for could still index outside the stack.
+- **A cut text line no longer ends in half a UTF-8 sequence.** The `...` marker could leave a lead byte with no
+  continuation, and strict decoders reject such a line: 196 of 351 cut lines of 2-, 3- and 4-byte scripts did. The
+  partial sequence is now dotted out, and the line is still exactly the buffer's size. This is the one change to the
+  text targets' output in this release.
+
+### Fixed — releases since 2.0.0 shipped without their source archive and checksums
+
+- **The bug.** release.yml uploaded the source tarball, `SHA256SUMS` and `/tmp/release-body.md` as one artifact.
+  upload-artifact roots an artifact of several paths at their common ancestor, so the absolute `/tmp` path rooted it
+  at `/`. The release job then found neither file at the workspace root, and action-gh-release, which does not fail on
+  unmatched files by default, published without them.
+- **The scope.** The GitHub releases API lists no assets on any of the 43 releases from 2.0.0 to 2.6.0. 0.8.1 to
+  1.0.0 have theirs.
+- **The fix.**
+  - The notes file is no longer in the artifact; the release job extracts its own copy.
+  - `fail_on_unmatched_files: true` makes a missing asset fail the release.
+  - The CHANGELOG section is required: a tag whose heading is undated, or whose section is empty, is refused.
+    Before, the release fell back to "No changelog entry for this release.", and the next `version-bump.sh` would
+    strip an undated heading, as it did to 2.4.8's notes.
+
+### Changed — performance
+
+On x86_64, cyrius 6.7.18, the same toolchain for both columns.
+
+Bench, the median of 5 interleaved runs of each tree's `tests/bcyr/sakshi.bcyr`:
+
+| | 2.6.0 | 2.6.1 |
+|---|---|---|
+| `trace_info` (stderr text line) | 671 ns | 578 ns |
+| `trace_filtered` | 8 ns | 6 ns |
+| `span_cycle` | 1.308 us | 1.183 us |
+| `span_at_cycle` | 1.307 us | 1.191 us |
+| `ring_write` | 75 ns | 41 ns |
+| `aring_write` | 78 ns | 48 ns |
+| `log_kv_ring_wide` | 320 ns | 129 ns |
+| `span_cycle_ring` | 133 ns | 126 ns |
+| `log_kv_ring` | 94 ns | 106 ns |
+| `log_kv_hook` | 28 ns | 31 ns |
+| `hook_emit` | 30 ns | 31 ns |
+
+`err_*`, `timestamp`, `clock_now_ticks` and `span_at_filtered` are within 1 ns. New rows: `span_cycle_chrome`
+2.120 us, `fmt_line` 105 ns, and `timestamp_reference` 1.422 us (the reference clock read on every event, as on a host
+with no invariant TSC).
+
+Instructions per operation, counted with a perf_event harness, which a busy machine does not disturb:
+
+| | 2.6.0 | 2.6.1 |
+|---|---|---|
+| `trace_filtered` | 59 | 32 |
+| `trace_info` (stderr text line) | 3,914 | 2,210 |
+| `span_cycle` (text) | 7,780 | 5,132 |
+| `ring_write` | 1,297 | 557 |
+| `aring_write` | 1,302 | 621 |
+| `info_ring` | 1,302 | 740 |
+| `log_kv_ring_wide` | 5,830 | 1,808 |
+| `span_cycle_ring` | 1,933 | 1,547 |
+| `decode_event` | 4,153 | 2,023 |
+| `ring_read_raw` / `aring_read_raw` (4 KiB) | 163,910 | 18,730 |
+| chrome span cycle | 30,277 | 14,414 |
+| chrome log event | 22,767 | 8,283 |
+| `span_at_filtered` | 200 | 179 |
+| `hook_emit` | 284 | 291 |
+
+- **The text path copies in bulk.**
+  - `_sk_buf_write_string` makes one `_sk_memcpy` call instead of a byte loop.
+  - `_sk_memcpy` finishes with one 4-, 2- and 1-byte step, not a byte loop.
+  - Numbers are written right to left once and copied once. `_sk_fmt_int`, which shifted them to offset 0 and
+    NUL-terminated them, is gone.
+- **The ring and atomic-ring writers and readers** copy in at most two bulk copies across the wrap
+  (`_sk_ring_put` / `_sk_ring_get`). Before, they copied one masked byte at a time and stored the global cursor after
+  each one.
+- **The six level fns test the level inline**, so a filtered call costs no extra frame. `_sk_log` stays, unchanged,
+  for the downstream code that calls it.
+- **The level-off mask test** is compiled only when a `SAKSHI_DISABLE_<LEVEL>` flag is set (`_SK_ANY_OFF`), because
+  cyrius does not fold an `if` on a const.
+- **The chrome writer copies a plain ASCII name whole.**
+- The fixes cost a little where the copies gained nothing:
+  - `hook_emit` 284 → 291 and `log_kv_hook` 264 → 309, from the re-entrancy guard (and, for log_kv, the level
+    clamp): about 1-3 ns.
+  - `log_kv_ring` 1,458 → 1,381 instructions but 94 → 106 ns. It logs a 2-byte message with a 1-byte key and value,
+    where three bulk copies, with their calls, cost more than byte loops did.
+  - Routing spans through the one dispatcher (Refactors below) costs about 130 instructions per span event, within
+    the totals above.
+- Considered and not taken: formatting digits with a multiply and shift in 8-digit groups instead of one `idiv` per
+  digit. It is 2% fewer instructions but measured 10% slower on this host (a Zen 3, whose divider is fast): 255 against
+  231 user cycles per 14-digit number, steady over 5 runs.
+
+### Changed — size: the chrome trace's JSON writer drops out of programs that never open a trace
+
+- **The cause.** cyrius 6.7.18's DCE roots every `&fn`, even one inside a dead fn, so `&_sk_chrome_write` kept the
+  4 KiB writer in every binary.
+- **The fix.** The writer is now published as a closure, which has no range of its own, so its call is followed only
+  from a live `sakshi_output_chrome_trace`.
+- Including sakshi without calling it now costs 1.8 KB of code, down from 7.6 KB.
+
+Smoke, `CYRIUS_DCE=1`:
+
+| Target | 2.6.0 | 2.6.1 |
+|---|---|---|
+| x86_64 | 42,112 B | 38,104 B |
+| AGNOS | 42,520 B | 34,432 B |
+| aarch64 | 144,400 B | 144,496 B |
+| PE | 143,360 B | 145,408 B |
+| cx | 62,211 B | 64,866 B |
+| Mach-O x86_64 | 114,688 B | 118,784 B |
+| Mach-O arm64 | 164,348 B | 164,348 B |
+
+aarch64 and PE do not compact (DCE fills dead code with NOPs), so they show the new code without the saving.
+
+### Changed — refactors (no output change)
+
+- **One target dispatcher for logs and spans.** `_sk_emit_ts(ts, level, category, msg, msg_len, sixth)` replaces two
+  copies of the target dispatch. `_sk_emit_span` is now a thin wrapper that writes the chrome record first, and the
+  hook guard and the pointer reads exist once.
+- **The ring decoder formats through `_sk_fmt_line`** instead of a third copy of it. `_sk_level_str` returns 1 for a
+  level sakshi writes and 0 otherwise, so the decoder's level check and the formatter can no longer drift apart.
+- **UDP** is compiled for `CYRIUS_TARGET_LINUX` only, replacing four nested `#ifndef`s. A new target gets the refusal,
+  not Linux's numbers.
+- **Removed** the unused `_SK_RING_MASK` and `_SK_ARING_MASK`, and the last reference to the exit syscall 2.6.0
+  removed.
+
+### Documentation
+
+- **README:**
+  - Every consumer includes `lib/sakshi.cyr`. The sibling-checkout `sakshi/src/lib.cyr` form never compiled outside
+    this repo.
+  - A "Compile-time levels" section, including the silent traps: an enum name, or a bare `-D SAKSHI_LEVEL`, reads
+    as 0, and `-D SAKSHI_LEVEL=3` is ignored.
+  - The measured size, replacing "2-3 KB".
+  - New constraints: control bytes (CWE-117), borrowed span names, and hook events.
+  - The masking of out-of-range error fields, and `ERR_CAT_NONE` in the categories table.
+- **`src/lib.cyr`:** its Provides block lists all 51 public fns (the five 2.6.0 additions were missing). Its
+  constraints now name the chrome trace's threads, the 256-byte line cut and zero heap.
+- **Source comments:**
+  - The hook's `category` is 0 on every event.
+  - `sakshi_log_kv`'s return counts only the 256-byte scratch, and log_kv ignores the compile-time level knobs.
+  - A negative runtime level drops `sakshi_fatal` too.
+  - The cx contract since cyrius 6.7.14 (-38, not raw pass-through).
+  - Darwin's clock route, and why non-Linux traces write pid/tid 1.
+  - A wrapped ring's window starts mid-event.
+  - Stale "step N" and "roadmap #N" tags removed.
+- **CLAUDE.md:**
+  - The buffer rule that produced the 2.5.10 defect is corrected. A local `var buf[N]` is N bytes; a bare top-level
+    `var x[N]` is N slots.
+  - The compiler name, the manifest name, the module map, the consumer include, the size target, and the version
+    sources are also brought up to date.
+- **CONTRIBUTING.md:** the pinned toolchain, `cyrius deps`, `scripts/test.sh`, `scripts/check.sh` and `distlib`. The
+  stale `memory/` notes from before 2.0 are removed; they describe a `lib/` symlink and `sakshi_full.cyr` that no
+  longer exist.
+- **Roadmap** reorganised for 2.6.x → 2.7.0 → 2.8.0 → later 2.x → 3.0:
+  - Completed items struck.
+  - The audit's deferred findings placed by release.
+  - The private names consumers call recorded as a constraint.
+  - The upstream asks listed: two DCE limits, constant-if folding, `-D NAME=VALUE`, and an acquire load.
+- **Correction to [2.6.0]:** it said `inferno` opens the chrome trace. inferno reads folded stacks; the trace opens in
+  chrome://tracing and Perfetto.
+
+### Tests and CI
+
+- **`scripts/check.sh` (new):** CI's gates as one POSIX sh script. CI calls each gate by name, so a local
+  `sh scripts/check.sh` runs the same commands.
+  - Default run: deps, lint, fmt, doc, api, distlib, smoke, test, trace, fuzz, xcompile, security, provides.
+  - Opt-in lanes: bench, aarch64, qemu64, win, cx.
+- **Every lane now runs the whole test suite:**
+  - `build-aarch64` runs every `tests/tcyr` file under qemu-aarch64, and every file again under
+    `qemu-x86_64 -cpu qemu64`.
+  - `build-windows` runs every file under wine. Until now both ran only the smoke, so a wrong aarch64 `gettid` or
+    swapped PE QPC/QPF numbers passed every lane.
+  - `build-cx` loops over the files by glob. It was a hardcoded list, which skipped a new file.
+  - A unit fails on a non-zero exit, on a last line that is not `N passed, 0 failed`, or on a build that warns on
+    sakshi's own sources.
+- **Compile-only builds for AGNOS, Mach-O x86_64 and Mach-O arm64:** `syscall_consts.tcyr`'s `#assert` rows are built
+  for each.
+  - It gains `getpid` / `gettid` per Linux arch and AGNOS `lseek`.
+  - A probe proves `--agnos` really selects the AGNOS block.
+- **The security job can fail.**
+  - Every `syscall()` must name an allowlisted `_SK_SYS_*` const, and every declared `_SK_SYS_*` must be on that list.
+  - Process creation, `/etc/` paths and a syscall instruction in inline asm are refused.
+  - `src/` may include only its modules plus `lib/atomic.cyr` and `lib/fnptr.cyr`.
+  - Each rule was shown to fail on a mutant first.
+- **New gates:**
+  - **Static data:** the smoke's bss must stay within 16,384 B (11,744 B today), and `src/` may declare no bare
+    top-level `var name[N]`. That shape is the 2.5.10 defect, which no gate noticed.
+  - **API surface:** `docs/api.snapshot` records the 51 public fns with their arities. A removed, re-aritied or
+    unrecorded fn fails.
+  - **Provides:** `src/lib.cyr`'s Provides block must list exactly the `fn sakshi_*` definitions.
+  - **Required files:** CLAUDE.md, CODE_OF_CONDUCT.md and the roadmap join the docs job's list.
+  - **Fuzz:** runs `cyrius fuzz` plain and with `--poison` over every `*.fcyr`.
+  - **Bench:** the output goes to a CSV artifact (`scripts/bench-csv.awk`), as a trend, never a gate.
+- **Install and permissions:**
+  - The cyrius installer is fetched from the pinned tag (`refs/tags/<pin>`), not `main`, and downloaded whole before
+    it runs. An empty pin fails.
+  - `build-cx`'s source-build fallback for `cycc_cx` is gone: the published 6.7.18 x86_64-linux tarball ships
+    `cycc_cx` and `cxvm`, checked by listing it. These were the roadmap's two patch follow-ups.
+  - Least privilege: every workflow reads by default, only the job that creates a release can write, and no checkout
+    leaves its token in `.git/config`.
+
+- **Tests.** `sakshi.tcyr` goes from 238 to 371 rows.
+  - The cut line is valid UTF-8.
+  - The hook re-entrancy guard is checked with the stderr lines read back.
+  - The `sakshi_log_kv` and `_sk_log` level clamp, and `log_kv`'s loss count with negative lengths.
+  - O_CLOEXEC on the file, the trace and the socket, read from `/proc/self/fdinfo`.
+  - `set_emit_hook(0)`, `_sk_level_str`, the 5 ms window floor, and negative `max_len` reads.
+  - A nothing-past-the-cap canary group: `_sk_fmt_line` / `_sk_fmt_span` at every cap 0-259, decode at every
+    `dst_cap` 0-39, and the raw reads.
+  - A UDP loopback group (Linux): a real receiver checks packet sizes, levels and the 256-byte clamp.
+  - File-target and `set_output_fd` read-back on per-process paths.
+  - Error masking pinned.
+  - On an x86 host with no invariant TSC, the counter-clock rows give way to reference-clock rows: 10 rows used to
+    fail under qemu64.
+  - The clock-against-reference rows now bracket their windows, so a loaded host no longer fails them.
+- **`chrome_trace.tcyr`** goes from 36 to 58 rows:
+  - Invalid UTF-8 in names, B/E records and args.
+  - `log_kv` levels in the trace, and the `ts` format.
+  - Short writes forced with `RLIMIT_FSIZE`: both the cut case and the nothing-written case (x86_64).
+  - It writes a per-process path. Only its last block keeps the fixed name CI's `json.load` reads.
+- **New `consts.tcyr`:** an `#assert` for each of the 34 public constants and `_SK_BIN_HDR_SIZE`, so any change to an
+  ABI value fails the build.
+- **New `threads.tcyr`** (Linux; 16 rows), the first test with threads:
+  - Four producers into the atomic ring, every event counted.
+  - 200 traces with four threads logging from the moment they open.
+  - Traces closed and reopened while threads log.
+  - Threads whose first clock reads coincide.
+  - On the 2.6.0 sources it crashes (SIGSEGV) in 5 of 5 runs. It passes pinned to 2 CPUs and to 1.
+- **Fuzz harnesses (new `fuzz/`):**
+  - `ring_decode.fcyr`: random headers, messages and caps through the ring and the decoder, with canaries.
+  - `json_string.fcyr`: random bytes and budgets through `_sk_json_string`, checked for strict UTF-8 JSON and the
+    budget.
+  - Both pass plain, `--poison` and `--poison=ab`, with clock-independent output. On the 2.6.0 sources they fail at
+    iterations 8 and 1.
+- **Bench:** gains `timestamp_reference`, `fmt_line` and `span_cycle_chrome`. The existing row names are unchanged.
+- **Proven to fail.** 36 rows of `sakshi.tcyr` and 16 of `chrome_trace.tcyr` fail on the 2.6.0 sources, so each one
+  pins a fix. Each fuzz harness also catches its own set of injected faults:
+  - `ring_decode` catches a newline at `buf + cap`, a write at `buf - 1`, a missing UTF-8 walk-back and a decode
+    without its length guard.
+  - `json_string` catches an output one byte past the budget, surrogates let through, a raw `"` and a missing
+    end-of-input check.
+
+### Verified
+
+All on cyrius 6.7.18.
+
+- **Gates.** `sh scripts/check.sh` passes all 13 default gates: deps, lint, fmt, doc, api, distlib, smoke, test, trace,
+  fuzz, xcompile, security, provides.
+- **Tests, rows per target:**
+
+  | File | x86_64 | aarch64 (qemu) | PE (wine) | cx (cxvm) | x86_64 qemu64 |
+  |---|---|---|---|---|---|
+  | `sakshi.tcyr` | 371 | 371 | 309 | 294 | 354 |
+  | `chrome_trace.tcyr` | 74 | 67 | 67 | 55 | 74 |
+  | `threads.tcyr` | 18 | 18 | fenced | fenced | 18 |
+  | `clock_init.tcyr` | 14 | 14 | 14 | 13 | 13 |
+  | `level_gate`, `level_disable`, `consts`, `syscall_consts` | 10, 8, 3, 1 | same | same | same | same |
+
+  `raw_include.tcyr` passes `--no-deps` on every lane, and AGNOS and both Mach-O targets compile every unit. The
+  smoke prints its lines on x86_64, aarch64, PE and cx.
+- **Byte-identical output.** A differential probe matches 2.6.0 byte for byte on x86_64, aarch64, PE and cx. It covers
+  numbers, strings, ring and atomic-ring bytes across wraps, decode at every cap, text lines and `sakshi_log_kv`.
+- **Race probes.** The audit's probes (first record, close against a reused fd, the null call, the clock's first
+  events, the span stack under two threads) are clean on x86_64 and on aarch64 under qemu.
+- **Clean build.** From a fresh copy of the tree, `cyrius deps` vendors `lib/` to the committed lock (20 verified) and
+  `cyrius build` passes, with the lock unchanged.
+- **Downstream.** The seven stdlib modules that include sakshi (`log`, `mabda`, `patra`, `sandhi`, `vani`, `yantra`,
+  `yukti`) build and run against this `dist/sakshi.cyr` in place of 6.7.18's `lib/sakshi.cyr`.
+  - The private names consumers call are unchanged: vani's `_sk_cpuid_invariant_tsc` / `_sk_clock_init`, yukti's
+    `_sk_clock_init_done`, vidya's `_sk_now_ns`, `_sk_log`, `_sk_open`, `_sk_file_fd` and `_sk_emit_hook`.
+- **Pre-release review.** A second adversarial review of this release's diff ran with three lenses (concurrency,
+  bounds and equivalence, cross-target), each followed by a refuting verifier. It found the close-park, record-0 and
+  hook-scope issues fixed above, and nothing else.
+- **Version.** `VERSION` is 2.6.1, `cyrius.cyml` reads it (`${file:VERSION}`), and `dist/sakshi.cyr` says v2.6.1.
+
+### Deferred
+
+To 2.7.0, which adds public API or changes output:
+- escaping control bytes on the text targets (CWE-117, MEDIUM);
+- `sakshi_log_err` and `sakshi_log_fields`;
+- saturating out-of-range error fields;
+- leaving the active target alone when another one is closed;
+- decoding a wrapped ring;
+- a per-thread hook guard.
+
+Later, or upstream: see [`docs/development/roadmap.md`](docs/development/roadmap.md).
+
 ## [2.6.0] - 2026-12-07
 
 Minor release: the cyrius 6.7.18 pin, and the four issues sakshi 2.5.10's consumers filed. Two of them are fixes: a

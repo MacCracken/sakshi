@@ -2,8 +2,11 @@
 # Include this file to use sakshi in your Cyrius project.
 #
 # Usage:
-#   include "src/lib.cyr"      (sibling checkout — Cyrius stdlib, AGNOS crates)
-#   include "lib/sakshi.cyr"   (external consumer — generated dist bundle)
+#   include "lib/sakshi.cyr"   (every consumer: the generated dist bundle, which
+#                              the cyrius stdlib folds in and `[deps.sakshi]`
+#                              vendors into lib/)
+#   include "src/lib.cyr"      (sakshi's own tests and programs; its module
+#                              paths resolve only from this repo's root)
 #
 # Provides:
 #   Error:  sakshi_err_new, sakshi_err_with_ctx, sakshi_err_at_span,
@@ -13,6 +16,7 @@
 #           sakshi_log_kv (one key=value pair, runtime level),
 #           sakshi_set_level, sakshi_get_level
 #   Span:   sakshi_span_enter, sakshi_span_exit, sakshi_span_depth,
+#           sakshi_span_enter_at, sakshi_span_exit_at (level-gated),
 #           sakshi_trace_set, sakshi_trace_id,
 #           sakshi_trace_set_128, sakshi_trace_id_hi, sakshi_trace_id_lo
 #   Output: sakshi_set_output_fd, sakshi_set_output,
@@ -22,8 +26,11 @@
 #           sakshi_output_atomic_ring, sakshi_aring_read_raw, sakshi_aring_len,
 #           sakshi_aring_clear, sakshi_aring_event_count,
 #           sakshi_output_udp, sakshi_output_udp_close, sakshi_ipv4,
-#           sakshi_set_emit_hook, sakshi_clear_emit_hook
-#   Clock:  sakshi_clock_recalibrate (long-running consumers, opt-in)
+#           sakshi_set_emit_hook, sakshi_clear_emit_hook,
+#           sakshi_output_chrome_trace, sakshi_output_chrome_trace_close
+#           (Trace Event JSON beside the target, not a target)
+#   Clock:  sakshi_clock_init (SK_CLOCK_COUNTER or SK_CLOCK_REFERENCE),
+#           sakshi_clock_recalibrate (long-running consumers, opt-in)
 #
 # Defaults: log level = INFO (3), output target = stderr. Override at runtime
 # via sakshi_set_level / sakshi_set_output before first emit.
@@ -34,6 +41,17 @@
 #     EXCEPTION: the SK_OUT_ATOMIC_RING target (v2.3.0) is multi-producer safe
 #     — its writer reserves space with a lock-free atomic_fetch_add, so several
 #     threads may emit into it concurrently. The reader stays single-consumer.
+#     A chrome trace also takes log events from any thread, on its own track,
+#     and may be closed or reopened while they log (2.6.1; a trace whose
+#     writers outlast close's bounded wait is parked and finished by the next
+#     close or open, and a new one returns -16 until then); its spans are
+#     single-threaded like every span. The clock's lazy setup is safe when
+#     several threads' first events coincide (2.6.1); sakshi_clock_init before
+#     starting threads is still the recommended order. The hook's re-entrancy
+#     guard holds while the program is single-threaded (output.cyr).
+#   - Text lines are at most 256 bytes; a longer one is cut and ends in "..."
+#     and a newline.
+#   - Zero heap allocation.
 #   - UDP output is unencrypted and unauthenticated. Do not send sensitive
 #     data over UDP without an application-layer security wrapper.
 #   - Monotonic timestamps overflow i64 after ~292 years of continuous uptime.

@@ -32,9 +32,7 @@ want = SK_CLOCK_REFERENCE;
 #endif
 
 test_group("sakshi_clock_init runs the setup once and names the clock");
-#ifndef CYRIUS_TARGET_AGNOS
 assert_eq(_sk_clock_init_done, 0, "nothing has run the setup yet");
-#endif
 var src = sakshi_clock_init();
 assert_eq(src, want, "the clock in force is the one this host can use");
 #ifndef CYRIUS_TARGET_AGNOS
@@ -61,10 +59,10 @@ assert_eq(sakshi_span_depth(), 0, "the span closed");
 
 if (src == SK_CLOCK_REFERENCE) {
     test_group("the reference clock: nothing to calibrate");
-    #ifndef CYRIUS_TARGET_AGNOS
+    # AGNOS too since 2.6.1: its setup used to install a "1 Hz" sentinel, which
+    # recalibrate returned.
     assert_eq(_sk_tsc_scale, 0, "no scale is installed");
     assert_eq(sakshi_clock_recalibrate(), 0, "recalibrate measures nothing and says so");
-    #endif
     assert_eq(sakshi_clock_init(), SK_CLOCK_REFERENCE, "and the reference clock stays in force");
 }
 if (src == SK_CLOCK_COUNTER) {

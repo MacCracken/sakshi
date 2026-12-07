@@ -4,8 +4,14 @@ on:
   push:
     tags: ['[0-9]*']
 
+# Least privilege (2.6.1): read-only by default, and only the job that creates
+# the release can write. Until 2.6.1 `contents: write` sat here, so every CI
+# Gate lane and Build Release, each of which runs the fetched cyrius installer,
+# held a write token that actions/checkout left in .git/config. The CI Gate
+# calls ci.yml as a reusable workflow: it inherits this read-only token, and
+# its own `contents: read` could only have lowered it.
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   ci:
@@ -18,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Verify version consistency
         run: |
@@ -39,20 +47,35 @@ jobs:
             echo "ERROR: cyrius.cyml version ($MANIFEST_RAW) != tag ($TAG_VERSION)"
             exit 1
           fi
+          # The tag's CHANGELOG heading must be dated (2.6.1). CI accepts
+          # `## [X.Y.Z] - Unreleased` while a version is in development; a
+          # release must not, because scripts/version-bump.sh strips every
+          # `- Unreleased` heading at the next bump and folds the released
+          # notes into the next version's, as it did to 2.4.8's in 2.4.9.
+          if ! awk -v h="## [$TAG_VERSION] - " '
+              index($0, h) == 1 && substr($0, length(h) + 1) ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][ \t]*$/ { ok = 1 }
+              END { exit !ok }' CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no dated '## [$TAG_VERSION] - YYYY-MM-DD' heading"
+            grep -nF "## [$TAG_VERSION]" CHANGELOG.md || true
+            exit 1
+          fi
           echo "Version verified: $TAG_VERSION"
 
       - name: Install Cyrius toolchain
         run: |
-          set -e
+          set -eo pipefail
           # The cyrius.cyml `[package].cyrius` pin is the single source of
           # truth for the toolchain version (CLAUDE.md § Scaffolding) — no
-          # version is hardcoded in this YAML. Read the pin and hand it to the
-          # upstream installer, which fetches + lays out $HOME/.cyrius/{bin,lib}
-          # (including the cycc_aarch64 / cycc_win cross-backends). Mirrors patra.
-          CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
+          # version is hardcoded in this YAML. The installer is fetched from
+          # that tag (until 2.6.1, from cyrius's main) and downloaded whole
+          # before it runs; it lays out $HOME/.cyrius/{bin,lib}. An empty pin or
+          # a tag that does not exist fails here.
+          CYRIUS_VERSION=$(sed -n 's/^cyrius = "\([^"]*\)".*$/\1/p' cyrius.cyml | head -n 1)
+          [ -n "$CYRIUS_VERSION" ] || { echo "::error::cyrius.cyml has no cyrius = \"X.Y.Z\" pin"; exit 1; }
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          curl -sSfL -o "$RUNNER_TEMP/cyrius-install.sh" \
+            "https://raw.githubusercontent.com/MacCracken/cyrius/refs/tags/${CYRIUS_VERSION}/scripts/install.sh"
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/cyrius-install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Build (DCE) + smoke
@@ -65,13 +88,19 @@ jobs:
           echo "$out" | grep -q "sakshi smoke ok"
 
       - name: Extract changelog
+        # The release's notes are its CHANGELOG section, so a missing or empty
+        # section fails here, before anything is packed. Until 2.6.1 it
+        # published "No changelog entry for this release." instead. The
+        # release job extracts its own copy for the notes.
         run: |
           VERSION="${GITHUB_REF_NAME}"
-          BODY=$(awk "/^## \\[$VERSION\\]/{found=1; next} /^## \\[/{if(found) exit} found{print}" CHANGELOG.md)
-          if [ -z "$BODY" ]; then
-            BODY="No changelog entry for this release."
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 { found = 1; next } /^## \[/ { if (found) exit } found { print }' \
+            CHANGELOG.md > "$RUNNER_TEMP/release-body.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/release-body.md"; then
+            echo "::error::CHANGELOG.md has no notes under '## [$VERSION]': refusing to release without them"
+            exit 1
           fi
-          echo "$BODY" > /tmp/release-body.md
+          cat "$RUNNER_TEMP/release-body.md"
 
       - name: Create source archive
         run: |
@@ -85,21 +114,31 @@ jobs:
           cat SHA256SUMS
 
       - name: Upload release artifacts
+        # Workspace files only. upload-artifact roots an artifact of several
+        # paths at their common ancestor, so the absolute /tmp notes path that
+        # sat in this list until 2.6.1 rooted it at /: the archive and
+        # SHA256SUMS then downloaded under home/runner/work/..., not at the
+        # workspace root where the release job's `files:` patterns look.
         uses: actions/upload-artifact@v4
         with:
           name: release-artifacts
           path: |
             sakshi-*-src.tar.gz
             SHA256SUMS
-            /tmp/release-body.md
           retention-days: 5
 
   release:
     name: Create GitHub Release
     needs: [build]
     runs-on: ubuntu-latest
+    # The one job that writes: action-gh-release creates the release and
+    # uploads its assets with this token. It runs no installer.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4
@@ -109,11 +148,12 @@ jobs:
       - name: Extract changelog
         run: |
           VERSION="${GITHUB_REF_NAME}"
-          BODY=$(awk "/^## \\[$VERSION\\]/{found=1; next} /^## \\[/{if(found) exit} found{print}" CHANGELOG.md)
-          if [ -z "$BODY" ]; then
-            BODY="No changelog entry for this release."
+          awk -v h="## [$VERSION]" 'index($0, h) == 1 { found = 1; next } /^## \[/ { if (found) exit } found { print }' \
+            CHANGELOG.md > /tmp/release-body.md
+          if ! grep -q '[^[:space:]]' /tmp/release-body.md; then
+            echo "::error::CHANGELOG.md has no notes under '## [$VERSION]': refusing to release without them"
+            exit 1
           fi
-          echo "$BODY" > /tmp/release-body.md
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -121,6 +161,9 @@ jobs:
           name: "sakshi ${{ github.ref_name }}"
           body_path: /tmp/release-body.md
           prerelease: ${{ startsWith(github.ref_name, '0.') }}
+          # A release missing its archive or checksums fails instead of
+          # publishing without them.
+          fail_on_unmatched_files: true
           files: |
             sakshi-${{ github.ref_name }}-src.tar.gz
             SHA256SUMS

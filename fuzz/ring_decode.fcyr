@@ -1,0 +1,330 @@
+# Fuzz: sakshi_ring_decode_event and the text-line formatters (2.6.1).
+#
+# The decoder gets the ring stream sakshi's own writer produces, mutated:
+# truncated, its msg_len fields rewritten (0, 4084, 4085, 0xFFFF, the bytes
+# left, past them), its level bytes swapped for ones sakshi writes and ones it
+# does not, bytes flipped, junk appended, headers forged inside messages. Each
+# stream is decoded from its start into a buffer of a random size from 0 to 299.
+# Then _sk_fmt_line and _sk_fmt_span format random messages (ASCII, and UTF-8
+# cut at random points) at random caps, with timestamps of 0, i64::MIN,
+# i64::MAX and random values, and lengths from -4 to 599.
+#
+# Every input and output is its own alloc() block. Under `cyrius fuzz --poison`
+# a write past either end of one hits a redzone and stops the run (exit 86);
+# under --poison=ab a read past the end of an input changes the output between
+# the two legs. In every mode 32 canary bytes on each side of each output are
+# checked after each call. The rules checked:
+#   decode  consumes 0, or 12 + its header's msg_len and no more than it was
+#           given; writes at most dst_cap bytes; a 0 comes with no text; a line
+#           written ends in a newline.
+#   format  returns at most cap bytes, at least 1 when cap > 0, ending in a
+#           newline; a cut line (exactly cap bytes) of UTF-8 input is UTF-8.
+#
+# Output is clock-independent: the stream is written with fixed timestamps and
+# the generator has a fixed seed, so the digest, which every decoded and
+# formatted byte goes into, is the same in both --poison=ab legs and in every run.
+
+include "lib/alloc.cyr"
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+var fz_seed = 0x5EED5A51;
+fn _fz_rnd(): i64 {
+    fz_seed = fz_seed * 6364136223846793005 + 1442695040888963407;
+    var r = fz_seed >> 33;
+    if (r < 0) { r = 0 - r; }
+    return r;
+}
+
+var fz_digest = 0;
+fn _fz_mix(v): i64 {
+    fz_digest = (fz_digest ^ v) * 1099511628211;
+    return 0;
+}
+
+fn _fz_mix_bytes(p, n): i64 {
+    var i = 0;
+    while (i < n) {
+        _fz_mix(load8(p + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 1 when buf[0, n) is well-formed UTF-8 (RFC 3629).
+fn _fz_utf8(buf, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var c = load8(buf + i);
+        var k = 0 - 1;
+        if (c < 0x80) { k = 0; }
+        if (c >= 0xC2 && c <= 0xDF) { k = 1; }
+        if (c >= 0xE0 && c <= 0xEF) { k = 2; }
+        if (c >= 0xF0 && c <= 0xF4) { k = 3; }
+        if (k < 0) { return 0; }
+        if (i + k >= n) { return 0; }
+        var lo = 0x80;
+        var hi = 0xBF;
+        if (c == 0xE0) { lo = 0xA0; }
+        if (c == 0xED) { hi = 0x9F; }
+        if (c == 0xF0) { lo = 0x90; }
+        if (c == 0xF4) { hi = 0x8F; }
+        var j = 1;
+        while (j <= k) {
+            var b = load8(buf + i + j);
+            if (b < lo || b > hi) { return 0; }
+            lo = 0x80;
+            hi = 0xBF;
+            j = j + 1;
+        }
+        i = i + k + 1;
+    }
+    return 1;
+}
+
+# A block of 32 + n + 32 bytes with the outer 32 on each side set to 0xEE;
+# returns the address of its middle n bytes.
+fn _fz_guarded(n): i64 {
+    var blk = alloc(n + 64);
+    var i = 0;
+    while (i < n + 64) {
+        store8(blk + i, 0xEE);
+        i = i + 1;
+    }
+    return blk + 32;
+}
+
+# 1 when the guards around the n bytes at p still hold 0xEE.
+fn _fz_guards_ok(p, n): i64 {
+    var i = 1;
+    while (i <= 32) {
+        if (load8(p - i) != 0xEE) { return 0; }
+        if (load8(p + n + i - 1) != 0xEE) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# The seed stream: what the ring writer produces for one of each event sakshi
+# writes (META, log levels, a span pair, a composed kv line, a long message, a
+# UTF-8 message, an empty one), at fixed timestamps.
+var fz_stream: u8[4096];
+var fz_stream_len = 0;
+var fz_msg: u8[600];
+fn _fz_seed_stream(): i64 {
+    sakshi_ring_clear();
+    var meta: u8[8];
+    store8(&meta, 1);
+    store8(&meta + 1, 12);
+    _sk_memcpy(&meta + 2, "sakshi", 6);
+    _sk_write_ring_event(1000, 0xFF, 0, &meta, 8);
+    _sk_write_ring_event(1234567890123, SK_INFO, 0, "hello ring", 10);
+    _sk_write_ring_event(1234567890456, SK_SPAN_ENTER, 0, "span_a", 6);
+    _sk_write_ring_event(1234567890789, SK_WARN, 0, "kv key=value", 12);
+    _sk_write_ring_event(1234567891000, SK_SPAN_EXIT, 0, "span_a", 6);
+    _sk_write_ring_event(9223372036854775807, SK_ERROR, 0, "an error with a longer message body", 35);
+    var i = 0;
+    while (i < 300) {
+        store8(&fz_msg + i, 97 + i % 26);
+        i = i + 1;
+    }
+    _sk_write_ring_event(42, SK_DEBUG, 0, &fz_msg, 300);
+    _sk_write_ring_event(0, SK_TRACE, 0, "\xE0\xA4\xB8\xE0\xA4\xB8\xF0\x9F\x98\x80 \xC3\xA9", 13);
+    _sk_write_ring_event(7, SK_FATAL, 0, "", 0);
+    fz_stream_len = sakshi_ring_read_raw(&fz_stream, 4096);
+    sakshi_ring_clear();
+    return fz_stream_len;
+}
+
+# One mutated stream, decoded event by event. Returns a failure code, or 0.
+fn _fz_decode_one(): i64 {
+    var work = alloc(8192);
+    _sk_memcpy(work, &fz_stream, fz_stream_len);
+    var m = fz_stream_len;
+    var muts = 1 + _fz_rnd() % 4;
+    while (muts > 0) {
+        var k = _fz_rnd() % 6;
+        if (k == 0) { m = _fz_rnd() % (m + 1); }
+        if (k == 1) {
+            var off = _fz_rnd() % (m + 1);
+            var pick = _fz_rnd() % 7;
+            var v = _fz_rnd() % 0x10000;
+            if (pick == 0) { v = 0; }
+            if (pick == 1) { v = 4084; }
+            if (pick == 2) { v = 4085; }
+            if (pick == 3) { v = 0xFFFF; }
+            if (pick == 4) { v = m - off; }
+            if (pick == 5) { v = m - off - 11; }
+            if (off + 2 <= 8192 && v >= 0) { store16(work + off, v & 0xFFFF); }
+        }
+        if (k == 2) {
+            var p = _fz_rnd() % (m + 1);
+            var lv = _fz_rnd() % 256;
+            var c = _fz_rnd() % 4;
+            if (c == 0) { lv = SK_INFO; }
+            if (c == 1) { lv = SK_SPAN_ENTER; }
+            if (c == 2) { lv = 0xFF; }
+            if (p < 8192) { store8(work + p, lv); }
+        }
+        if (k == 3) {
+            var f = 1 + _fz_rnd() % 8;
+            while (f > 0) {
+                var q = _fz_rnd() % (m + 1);
+                if (q < 8192) { store8(work + q, _fz_rnd() % 256); }
+                f = f - 1;
+            }
+        }
+        if (k == 4) {
+            var g = _fz_rnd() % 64;
+            while (g > 0 && m < 8191) {
+                store8(work + m, _fz_rnd() % 256);
+                m = m + 1;
+                g = g - 1;
+            }
+        }
+        if (k == 5) {
+            # A forged header inside the stream, with a plausible msg_len.
+            var h = _fz_rnd() % (m + 1);
+            if (h + 12 <= 8192) {
+                store64(work + h, _fz_rnd());
+                store8(work + h + 8, SK_INFO);
+                store8(work + h + 9, 0);
+                store16(work + h + 10, _fz_rnd() % 64);
+            }
+        }
+        muts = muts - 1;
+    }
+    # The stream in an exact-size block, so a read past its end is a read of
+    # the redzone under --poison.
+    var bn = m;
+    if (bn < 1) { bn = 1; }
+    var b = alloc(bn);
+    _sk_memcpy(b, work, m);
+    var cap = _fz_rnd() % 300;
+    if (_fz_rnd() % 4 == 0) { cap = _fz_rnd() % 6; }
+    var dst = _fz_guarded(cap);
+    var tl: i64 = 0;
+    var at = 0;
+    var events = 0;
+    while (at < m) {
+        store64(&tl, 0 - 7);
+        var c2 = sakshi_ring_decode_event(b + at, m - at, dst, cap, &tl);
+        var t = load64(&tl);
+        if (_fz_guards_ok(dst, cap) == 0) { return 1; }
+        if (c2 != 0 && (c2 < 12 || c2 > m - at)) { return 2; }
+        if (c2 != 0 && c2 != 12 + load16(b + at + 10)) { return 3; }
+        if (t < 0 || t > cap) { return 4; }
+        if (c2 == 0 && t != 0) { return 5; }
+        if (c2 != 0 && cap > 0) {
+            if (t < 1) { return 6; }
+            if (load8(dst + t - 1) != 10) { return 7; }
+        }
+        _fz_mix(c2);
+        _fz_mix(t);
+        _fz_mix_bytes(dst, t);
+        if (c2 == 0) { break; }
+        events = events + 1;
+        at = at + c2;
+    }
+    _fz_mix(events);
+    return 0;
+}
+
+# One formatted line. Returns a failure code, or 0.
+fn _fz_fmt_one(): i64 {
+    var cap = _fz_rnd() % 300;
+    if (_fz_rnd() % 3 == 0) { cap = _fz_rnd() % 6; }
+    var mlen = _fz_rnd() % 600;
+    if (_fz_rnd() % 8 == 0) { mlen = 0 - (_fz_rnd() % 5); }
+    var mb = mlen;
+    if (mb < 1) { mb = 1; }
+    var msg = alloc(mb);
+    var utf = _fz_rnd() % 2;
+    var i = 0;
+    while (i < mlen) {
+        if (utf == 0) { store8(msg + i, 33 + _fz_rnd() % 90); }
+        if (utf == 1) {
+            # Whole UTF-8 sequences of 1 to 4 bytes, the last one cut where
+            # the message ends.
+            var l = 1 + _fz_rnd() % 4;
+            var s0 = 0x41;
+            if (l == 2) { s0 = 0xC3; }
+            if (l == 3) { s0 = 0xE0; }
+            if (l == 4) { s0 = 0xF0; }
+            store8(msg + i, s0);
+            var j = 1;
+            while (j < l && i + j < mlen) {
+                var cb = 0x80 + _fz_rnd() % 64;
+                if (j == 1 && l == 3) { cb = 0xA0 + _fz_rnd() % 32; }
+                if (j == 1 && l == 4) { cb = 0x90 + _fz_rnd() % 48; }
+                store8(msg + i + j, cb);
+                j = j + 1;
+            }
+            i = i + j - 1;
+        }
+        i = i + 1;
+    }
+    # Input that is UTF-8 throughout (no sequence cut by the message's end).
+    var whole = 0;
+    if (mlen > 0) { whole = _fz_utf8(msg, mlen); }
+    var ts = _fz_rnd() * 4096;
+    var tk = _fz_rnd() % 5;
+    if (tk == 0) { ts = 0; }
+    if (tk == 1) { ts = 0 - ts; }
+    if (tk == 2) { ts = 9223372036854775807; }
+    if (tk == 3) { ts = 0 - 9223372036854775807 - 1; }
+    var dst = _fz_guarded(cap);
+    var n = 0;
+    var which = _fz_rnd() % 3;
+    if (which == 0) { n = _sk_fmt_line(dst, cap, ts, "INFO", 4, msg, mlen); }
+    if (which == 1) { n = _sk_fmt_span(dst, cap, ts, "EXIT", 4, msg, mlen, _fz_rnd() % 100000); }
+    if (which == 2) { n = _sk_fmt_span(dst, cap, ts, "ENTER", 5, msg, mlen, 0); }
+    if (_fz_guards_ok(dst, cap) == 0) { return 11; }
+    if (n < 0 || n > cap) { return 12; }
+    if (cap > 0 && n < 1) { return 13; }
+    if (cap > 0 && load8(dst + n - 1) != 10) { return 14; }
+    if (whole == 1 && n == cap && cap >= 4) {
+        if (_fz_utf8(dst, n) == 0) { return 15; }
+    }
+    _fz_mix(n);
+    _fz_mix_bytes(dst, n);
+    return 0;
+}
+
+alloc_init();
+_fz_seed_stream();
+var fz_iters = 20000;
+var fz_it = 0;
+var fz_fail = 0;
+while (fz_it < fz_iters) {
+    var f1 = _fz_decode_one();
+    var f2 = _fz_fmt_one();
+    if (f1 != 0 || f2 != 0) {
+        syscall(SYS_WRITE, 1, "FAIL iteration ", 15);
+        fmt_int(fz_it);
+        syscall(SYS_WRITE, 1, " code ", 6);
+        fmt_int(f1 + f2);
+        syscall(SYS_WRITE, 1, "\n", 1);
+        fz_fail = 1;
+        break;
+    }
+    # Under --poison, check every block of this iteration before the reset
+    # forgets them.
+    #ifdef CYRIUS_POISON
+    if (poison_sweep() != 0) {
+        fz_fail = 1;
+        break;
+    }
+    #endif
+    alloc_reset();
+    fz_it = fz_it + 1;
+}
+syscall(SYS_WRITE, 1, "sakshi ring_decode + fmt: ", 26);
+fmt_int(fz_it);
+syscall(SYS_WRITE, 1, " iterations, digest ", 20);
+fmt_int(fz_digest);
+syscall(SYS_WRITE, 1, "\n", 1);
+syscall(SYS_EXIT, fz_fail);

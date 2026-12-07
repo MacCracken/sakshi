@@ -2,7 +2,8 @@
 /build/
 /target/
 
-# Stdlib symlink (created by scripts/test.sh or developer)
+# Stdlib leaves: a real directory written by `cyrius deps` (a symlinked lib/ is
+# refused), hash-locked by the committed cyrius.lock
 /lib
 
 # IDE

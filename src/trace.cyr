@@ -1,9 +1,11 @@
 # trace.cyr — log levels and structured output for sakshi
-# Routes through _sk_emit: binary for buffer/UDP, text for stderr/file/hook.
+# Routes through _sk_emit: binary for the ring, atomic ring and UDP, the
+# unformatted fields for the hook, text for stderr and file, plus a JSON record
+# when a chrome trace is open.
 # Zero heap allocation.
 # Depends: format.cyr, output.cyr (included via lib.cyr)
 #
-# Compile-time level elimination (roadmap #1). Two complementary knobs —
+# Compile-time level elimination. Two complementary knobs —
 # both drop the emit path at compile time, so the level costs zero bytes and
 # zero cycles (not just a runtime skip). The public fn stays defined for
 # source compat; its body becomes a bare `return 0;`.
@@ -19,13 +21,25 @@
 #      directive this relies on needs a `#define NAME VALUE` (cyrius 2.1.0+).
 #      `fatal` has no threshold gate — it is always compiled in (only the
 #      explicit disable flag below can remove it).
+#      ⚠ The value must be a decimal literal from 0 to 5: `#if` reads anything
+#      else as 0, silently. So an enum name (`#define SAKSHI_LEVEL SK_DEBUG`;
+#      the preprocessor cannot see enums), a bare `-D SAKSHI_LEVEL` or
+#      `[build] defines = ["SAKSHI_LEVEL"]` all compile out error, warn, info,
+#      debug and trace, leaving fatal. And `-D SAKSHI_LEVEL=3` defines a
+#      different name, `SAKSHI_LEVEL=3`, so the default of 5 stays. Neither
+#      warns.
 #   2. Per-level flags — `-D SAKSHI_DISABLE_<LEVEL>` (FATAL/ERROR/WARN/INFO/
 #      DEBUG/TRACE) drop one specific level regardless of the threshold (e.g.
 #      keep TRACE but silence a noisy DEBUG). A disable flag always wins.
 #
+# Both knobs gate the six per-level fns and the level-gated spans
+# (sakshi_span_enter_at / _exit_at). They do NOT gate sakshi_log_kv, whose level
+# is a run-time argument: a level compiled out of sakshi_debug is still emitted
+# through sakshi_log_kv(SK_DEBUG, ...) whenever the runtime level passes it.
+#
 # v2.2.1: cyrius 5.7.48 evaluates user-macro `#ifdef`/`#ifndef`/`#if` inside
 # fn bodies (verified via probe), so each level is a single fn with the guard
-# around its `_sk_log` call — no more dual-define at outer scope.
+# around its emit — no more dual-define at outer scope.
 
 # Log levels — lower value = higher severity
 enum LogLevel {
@@ -77,47 +91,70 @@ const _SK_LEVEL_CEIL = 0;
 # The SAKSHI_DISABLE_<LEVEL> flags as a const bit mask, bit n for level n (2.6.0,
 # for the same runtime comparison). 0 unless a flag is set.
 #ifdef SAKSHI_DISABLE_FATAL
+#ifndef _SK_ANY_OFF
+#define _SK_ANY_OFF 1
+#endif
 const _SK_OFF_FATAL = 1;
 #endif
 #ifndef SAKSHI_DISABLE_FATAL
 const _SK_OFF_FATAL = 0;
 #endif
 #ifdef SAKSHI_DISABLE_ERROR
+#ifndef _SK_ANY_OFF
+#define _SK_ANY_OFF 1
+#endif
 const _SK_OFF_ERROR = 2;
 #endif
 #ifndef SAKSHI_DISABLE_ERROR
 const _SK_OFF_ERROR = 0;
 #endif
 #ifdef SAKSHI_DISABLE_WARN
+#ifndef _SK_ANY_OFF
+#define _SK_ANY_OFF 1
+#endif
 const _SK_OFF_WARN = 4;
 #endif
 #ifndef SAKSHI_DISABLE_WARN
 const _SK_OFF_WARN = 0;
 #endif
 #ifdef SAKSHI_DISABLE_INFO
+#ifndef _SK_ANY_OFF
+#define _SK_ANY_OFF 1
+#endif
 const _SK_OFF_INFO = 8;
 #endif
 #ifndef SAKSHI_DISABLE_INFO
 const _SK_OFF_INFO = 0;
 #endif
 #ifdef SAKSHI_DISABLE_DEBUG
+#ifndef _SK_ANY_OFF
+#define _SK_ANY_OFF 1
+#endif
 const _SK_OFF_DEBUG = 16;
 #endif
 #ifndef SAKSHI_DISABLE_DEBUG
 const _SK_OFF_DEBUG = 0;
 #endif
 #ifdef SAKSHI_DISABLE_TRACE
+#ifndef _SK_ANY_OFF
+#define _SK_ANY_OFF 1
+#endif
 const _SK_OFF_TRACE = 32;
 #endif
 #ifndef SAKSHI_DISABLE_TRACE
 const _SK_OFF_TRACE = 0;
 #endif
 const _SK_LEVEL_OFF = _SK_OFF_FATAL | _SK_OFF_ERROR | _SK_OFF_WARN | _SK_OFF_INFO | _SK_OFF_DEBUG | _SK_OFF_TRACE;
+# _SK_ANY_OFF is defined (2.6.1) when any flag is set, so code that tests the
+# mask can be compiled out with #ifdef: cyrius does not fold an `if` on a const
+# (cyrius issue 2026-10-08-constant-if-arms-not-folded), and an
+# `if (_SK_LEVEL_OFF != 0)` would compare 0 with 0 on every call.
 
 # Current log level — messages above this level are suppressed.
 var _sk_log_level = SK_INFO;
 
-# Set the active log level
+# Set the active log level. Events at levels above it are dropped at run time.
+# A negative level drops every level, fatal included.
 fn sakshi_set_level(level): i64 {
     _sk_log_level = level;
     return 0;
@@ -128,24 +165,31 @@ fn sakshi_get_level(): i64 {
     return _sk_log_level;
 }
 
-# Internal: emit a log event if level is enabled
+# Internal: emit a log event if level is enabled. sakshi's own level fns test
+# the level inline since 2.6.1 (a filtered call then costs no extra frame); this
+# stays for the downstream code that calls it directly, and clamps a level
+# outside SK_FATAL..SK_TRACE as sakshi_log_kv does (2.6.1): -1 would be stored
+# as sakshi's META record, 10 / 11 as span records.
 fn _sk_log(level, msg, msg_len): i64 {
     if (level > _sk_log_level) { return 0; }
+    if (level < SK_FATAL) { level = SK_FATAL; }
+    if (level > SK_TRACE) { level = SK_TRACE; }
     _sk_emit(level, 0, msg, msg_len);
     return 0;
 }
 
 # Public API — each takes a message string and its byte length.
-# Each body's `_sk_log` call is gated by both knobs (see header): the
-# `#ifndef SAKSHI_DISABLE_<LEVEL>` flag and the `#if SAKSHI_LEVEL >= <n>`
-# threshold. If either elides it, the body is a bare `return 0;` stub and
+# Each body's level test and _sk_emit call are gated by both knobs (see header):
+# the `#ifndef SAKSHI_DISABLE_<LEVEL>` flag and the `#if SAKSHI_LEVEL >= <n>`
+# threshold. If either elides them, the body is a bare `return 0;` stub and
 # the call site costs nothing.
 
-# Log a fatal message (always emitted regardless of runtime level).
-# No threshold gate — fatal is always compiled in unless explicitly disabled.
+# Log a fatal message. It passes every runtime level >= SK_FATAL (0); only a
+# negative runtime level, or -D SAKSHI_DISABLE_FATAL, drops it. No threshold
+# gate — fatal is always compiled in unless explicitly disabled.
 fn sakshi_fatal(msg, msg_len): i64 {
     #ifndef SAKSHI_DISABLE_FATAL
-    _sk_log(SK_FATAL, msg, msg_len);
+    if (SK_FATAL <= _sk_log_level) { _sk_emit(SK_FATAL, 0, msg, msg_len); }
     #endif
     return 0;
 }
@@ -154,7 +198,7 @@ fn sakshi_fatal(msg, msg_len): i64 {
 fn sakshi_error(msg, msg_len): i64 {
     #ifndef SAKSHI_DISABLE_ERROR
     #if SAKSHI_LEVEL >= 1
-    _sk_log(SK_ERROR, msg, msg_len);
+    if (SK_ERROR <= _sk_log_level) { _sk_emit(SK_ERROR, 0, msg, msg_len); }
     #endif
     #endif
     return 0;
@@ -164,7 +208,7 @@ fn sakshi_error(msg, msg_len): i64 {
 fn sakshi_warn(msg, msg_len): i64 {
     #ifndef SAKSHI_DISABLE_WARN
     #if SAKSHI_LEVEL >= 2
-    _sk_log(SK_WARN, msg, msg_len);
+    if (SK_WARN <= _sk_log_level) { _sk_emit(SK_WARN, 0, msg, msg_len); }
     #endif
     #endif
     return 0;
@@ -174,7 +218,7 @@ fn sakshi_warn(msg, msg_len): i64 {
 fn sakshi_info(msg, msg_len): i64 {
     #ifndef SAKSHI_DISABLE_INFO
     #if SAKSHI_LEVEL >= 3
-    _sk_log(SK_INFO, msg, msg_len);
+    if (SK_INFO <= _sk_log_level) { _sk_emit(SK_INFO, 0, msg, msg_len); }
     #endif
     #endif
     return 0;
@@ -184,7 +228,7 @@ fn sakshi_info(msg, msg_len): i64 {
 fn sakshi_debug(msg, msg_len): i64 {
     #ifndef SAKSHI_DISABLE_DEBUG
     #if SAKSHI_LEVEL >= 4
-    _sk_log(SK_DEBUG, msg, msg_len);
+    if (SK_DEBUG <= _sk_log_level) { _sk_emit(SK_DEBUG, 0, msg, msg_len); }
     #endif
     #endif
     return 0;
@@ -194,7 +238,7 @@ fn sakshi_debug(msg, msg_len): i64 {
 fn sakshi_trace(msg, msg_len): i64 {
     #ifndef SAKSHI_DISABLE_TRACE
     #if SAKSHI_LEVEL >= 5
-    _sk_log(SK_TRACE, msg, msg_len);
+    if (SK_TRACE <= _sk_log_level) { _sk_emit(SK_TRACE, 0, msg, msg_len); }
     #endif
     #endif
     return 0;
@@ -204,12 +248,19 @@ fn sakshi_trace(msg, msg_len): i64 {
 # Composes "msg key=value" into a 256-byte scratch and emits ONE event, so it
 # routes through every output target (stderr/file/ring/UDP/hook) — unlike a
 # multi-write, which would only reach the text targets and would tear binary
-# events. Truncates at 256 bytes (matching _sk_emit's text/UDP buffers).
+# events. The composed line is cut at 256 bytes. The ring, atomic ring and UDP
+# targets carry all of that; the stderr / file line also holds "[ts] [LEVEL] "
+# (about 23-27 bytes) and its newline in its own 256 bytes, so past about 228
+# composed bytes it is cut again and ends in "...", and the pair, being last,
+# goes first.
 #
-# Level is a runtime arg, so there is no compile-time per-level elision here
-# (unlike sakshi_info etc.); gate at the call site with the per-level fns if a
-# zero-cost path is needed. Runtime level filtering still applies. All lengths
-# are explicit byte counts (sakshi convention — no strlen, no NUL requirement).
+# Level is a runtime arg, so SAKSHI_LEVEL and SAKSHI_DISABLE_<LEVEL> do not
+# apply here (see the header): gate at the call site with the per-level fns if
+# a level must be compiled out. Runtime level filtering still applies. Only
+# SK_FATAL..SK_TRACE are log levels: a level outside them is clamped into that
+# range (2.6.1), so which events pass is unchanged but every record carries a
+# real level. All lengths are explicit byte counts (sakshi convention — no
+# strlen, no NUL requirement).
 # Folded from agnosys logging.cyr (log_msg_kv) in the agnosys → agnodrm
 # decomposition; sakshi is the ecosystem logging home.
 #
@@ -228,67 +279,70 @@ fn sakshi_trace(msg, msg_len): i64 {
 # The 256-byte scratch used to truncate in silence: a long message plus its
 # pair was cut with no marker and no way for the caller to know. The buffer
 # stays fixed (this is the zero-allocation hot path), but the loss is now
-# reported. Every existing caller ignores the return, and 0 still means "all of
-# it was emitted". The hook path never truncates — it does not compose.
+# reported. Every existing caller ignores the return. It counts only what the
+# 256-byte composition scratch dropped: 0 means the composed text fit the
+# scratch, not that every target kept all of it (the text targets' second cut
+# above, and the chrome trace's 64 / 200-byte args budgets, are not counted).
+# The hook path never truncates — it does not compose.
 fn sakshi_log_kv(level, msg, msg_len, key, key_len, val, val_len): i64 {
     if (level > _sk_log_level) { return 0; }
+    # Only 0-5 are log levels. A negative one passes every runtime filter, and
+    # the binary targets keep one byte of it: -1 was stored as sakshi's META
+    # record, 10 / 11 (or -246 / -245) as span records, which the decoder and the
+    # chrome trace then took for spans.
+    if (level < SK_FATAL) { level = SK_FATAL; }
+    if (level > SK_TRACE) { level = SK_TRACE; }
     var ts = _sk_now_ns();
 
     # 2.6.0: an open chrome trace gets the message unflattened, with the pair as
     # the record's "args", whatever the output target (output.cyr).
-    if (_sk_chrome_writer != 0) {
+    var cw = _sk_chrome_writer;     # read once (output.cyr, _sk_emit)
+    if (cw != 0) {
         var kv[32];
         store64(&kv, key);
         store64(&kv + 8, key_len);
         store64(&kv + 16, val);
         store64(&kv + 24, val_len);
-        fncall5(_sk_chrome_writer, ts, level, msg, msg_len, &kv);
+        fncall5(cw, ts, level, msg, msg_len, &kv);
     }
 
     if (_sk_output_target == SK_OUT_HOOK) {
-        if (_sk_emit_hook != 0) {
-            # count, then one 32-byte {key, key_len, val, val_len} record.
-            var fields[40];
-            store64(&fields, 1);
-            store64(&fields + 8, key);
-            store64(&fields + 16, key_len);
-            store64(&fields + 24, val);
-            store64(&fields + 32, val_len);
-            fncall6(_sk_emit_hook, ts, level, 0, msg, msg_len, &fields);
+        # The same guard as _sk_emit_ts (output.cyr): single-threaded programs
+        # only, and a nested event is composed below and written to stderr.
+        if (_sk_hook_active == 0 || _threads_active != 0) {
+            var hk = _sk_emit_hook;
+            if (hk != 0) {
+                # count, then one 32-byte {key, key_len, val, val_len} record.
+                var fields[40];
+                store64(&fields, 1);
+                store64(&fields + 8, key);
+                store64(&fields + 16, key_len);
+                store64(&fields + 24, val);
+                store64(&fields + 32, val_len);
+                _sk_hook_active = 1;
+                fncall6(hk, ts, level, 0, msg, msg_len, &fields);
+                _sk_hook_active = 0;
+            }
+            return 0;
         }
-        return 0;
+        # Raised by the hook itself: composed below and written to stderr.
     }
 
     var buf[256];
-    var pos = 0;
-    var i = 0;
-    while (i < msg_len) {
-        if (pos >= 256) { break; }
-        store8(&buf + pos, load8(msg + i));
-        pos = pos + 1;
-        i = i + 1;
-    }
+    var pos = _sk_buf_write_string(&buf, 0, 256, msg, msg_len);
     if (pos < 256) { store8(&buf + pos, 32); pos = pos + 1; }    # ' '
-    i = 0;
-    while (i < key_len) {
-        if (pos >= 256) { break; }
-        store8(&buf + pos, load8(key + i));
-        pos = pos + 1;
-        i = i + 1;
-    }
+    pos = _sk_buf_write_string(&buf, pos, 256, key, key_len);
     if (pos < 256) { store8(&buf + pos, 61); pos = pos + 1; }    # '='
-    i = 0;
-    while (i < val_len) {
-        if (pos >= 256) { break; }
-        store8(&buf + pos, load8(val + i));
-        pos = pos + 1;
-        i = i + 1;
-    }
-    _sk_emit_ts(ts, level, 0, &buf, pos);
+    pos = _sk_buf_write_string(&buf, pos, 256, val, val_len);
+    _sk_emit_ts(ts, level, 0, &buf, pos, 0);
 
     # The composed line is msg + ' ' + key + '=' + val. Anything past 256 was
-    # dropped; report how much rather than losing it silently.
-    var want = msg_len + 1 + key_len + 1 + val_len;
+    # dropped; report how much rather than losing it silently. A negative length
+    # composes nothing, so it counts as 0, not as a negative.
+    var want = 2;
+    if (msg_len > 0) { want = want + msg_len; }
+    if (key_len > 0) { want = want + key_len; }
+    if (val_len > 0) { want = want + val_len; }
     if (want > 256) { return want - 256; }
     return 0;
 }

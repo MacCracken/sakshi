@@ -1,8 +1,12 @@
 # output.cyr — output targets for sakshi
-# Supports: stderr (default), file, ring buffer (binary), UDP (binary), hook.
+# Supports: stderr (default), file, ring buffer (binary), atomic ring (binary,
+# multi-producer), UDP (binary), hook; plus the chrome trace sink (Trace Event
+# JSON), which sits beside whichever target is selected.
 # Target selection via sakshi_set_output / sakshi_set_emit_hook at runtime.
-# Depends: clock.cyr (for _sk_now_ns), format.cyr (for _sk_memcpy),
-#          lib/fnptr.cyr (for subscriber hook dispatch — fncall6),
+# Depends: clock.cyr (for _sk_now_ns), format.cyr (_sk_memcpy, _sk_buf_write_*,
+#          _sk_fmt_line / _sk_fmt_span / _sk_fmt_end, _SK_BIN_HDR_SIZE),
+#          syscalls.cyr (_SK_SYS_*, _SK_O_*, _sk_open), trace.cyr (SK_SPAN_*),
+#          lib/fnptr.cyr (for subscriber hook dispatch — fncall5 / fncall6),
 #          lib/atomic.cyr (for the SK_OUT_ATOMIC_RING reservation writer —
 #          atomic_fetch_add / atomic_load / atomic_store)
 
@@ -39,19 +43,12 @@ var _sk_file_fd: i64 = 0 - 1;
 
 # Open a file for append-mode logging. Returns fd or negative on error.
 # path must be a trusted, hardcoded or config-derived value — no user input.
-# flags = O_WRONLY | O_CREAT | O_APPEND. These bits DIFFER on Darwin, so the
-# literal must be per-target — a Linux 1089 passed to Darwin's open() is the
-# wrong flag set and the file is never created (cyrius issue 2026-06-17):
-#   Linux/Windows:  1 | 64    | 1024  = 1089  (0x441)
-#   Darwin (macOS): 1 | 0x200 | 0x8   = 521   (0x209)
-# mode: 0644 = 0x1A4 (same on all targets).
+# Flags: _SK_O_LOG, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, per target in
+# syscalls.cyr; the fd is close-on-exec. Mode 0644 = 0x1A4 on all targets.
+# AGNOS honours no append flag yet, so there _sk_open seeks to the end once at
+# open: a second fd writing the same file can then overwrite this one's lines.
 fn sakshi_output_file(path): i64 {
-    #ifdef CYRIUS_TARGET_MACOS
-    var fd = _sk_open(path, 521, 0x1A4);
-    #endif
-    #ifndef CYRIUS_TARGET_MACOS
-    var fd = _sk_open(path, 1089, 0x1A4);
-    #endif
+    var fd = _sk_open(path, _SK_O_LOG, 0x1A4);
     if (fd < 0) { return fd; }
     # Close the previous descriptor first. Calling sakshi_output_file twice used
     # to overwrite _sk_file_fd and leak the old fd for the life of the process —
@@ -91,9 +88,6 @@ fn _sk_write_file(buf, len): i64 {
 var _sk_ring_buf: u8[4096];
 var _sk_ring_write: i64 = 0;
 var _sk_ring_count: i64 = 0;
-enum _SkRingConst {
-    _SK_RING_MASK = 0xFFF;
-}
 
 # Enable ring buffer output.
 # Emits a metadata event (level=0xFF) describing the binary format.
@@ -106,6 +100,29 @@ fn sakshi_output_buffer(): i64 {
     store8(&meta + 1, 12);
     _sk_memcpy(&meta + 2, "sakshi", 6);
     _sk_write_ring_event(_sk_now_ns(), 0xFF, 0, &meta, 8);
+    return 0;
+}
+
+# Internal: copy n bytes (0 <= n <= 4096) from src into a 4096-byte ring at
+# cursor c, in at most two bulk copies: up to the end of the ring, then from its
+# start. An event or a read is at most 4096 bytes, so it wraps at most once
+# (2.6.1; the writers and readers masked and copied one byte at a time).
+fn _sk_ring_put(ring, c, src, n): i64 {
+    var off = c & 0xFFF;
+    var first = 4096 - off;
+    if (first > n) { first = n; }
+    _sk_memcpy(ring + off, src, first);
+    if (n > first) { _sk_memcpy(ring, src + first, n - first); }
+    return 0;
+}
+
+# Internal: the reverse: n bytes of a 4096-byte ring, from cursor c, into dst.
+fn _sk_ring_get(ring, c, dst, n): i64 {
+    var off = c & 0xFFF;
+    var first = 4096 - off;
+    if (first > n) { first = n; }
+    _sk_memcpy(dst, ring + off, first);
+    if (n > first) { _sk_memcpy(dst + first, ring, n - first); }
     return 0;
 }
 
@@ -142,21 +159,11 @@ fn _sk_write_ring_event(ts, level, category, msg, msg_len): i64 {
     store8(&hdr + 9, category);
     store16(&hdr + 10, m_len);
 
-    # Copy header into ring (byte-by-byte for wrap safety)
-    var hi = 0;
-    while (hi < 12) {
-        store8(&_sk_ring_buf + (_sk_ring_write & _SK_RING_MASK), load8(&hdr + hi));
-        _sk_ring_write = _sk_ring_write + 1;
-        hi = hi + 1;
-    }
-
-    # Copy message bytes into ring
-    var mi = 0;
-    while (mi < m_len) {
-        store8(&_sk_ring_buf + (_sk_ring_write & _SK_RING_MASK), load8(msg + mi));
-        _sk_ring_write = _sk_ring_write + 1;
-        mi = mi + 1;
-    }
+    # Header, then message, each in at most two copies across the wrap.
+    var w = _sk_ring_write;
+    _sk_ring_put(&_sk_ring_buf, w, &hdr, 12);
+    _sk_ring_put(&_sk_ring_buf, w + 12, msg, m_len);
+    _sk_ring_write = w + 12 + m_len;
 
     _sk_ring_count = _sk_ring_count + 1;
     return 0;
@@ -165,16 +172,16 @@ fn _sk_write_ring_event(ts, level, category, msg, msg_len): i64 {
 # Read raw ring buffer bytes into dst. Returns bytes read.
 # Reads the most recent data (up to 4096 bytes).
 # Caller must ensure dst points to a buffer of at least max_len bytes.
+# Once the ring has wrapped, the window starts inside an event, so decoding it
+# from offset 0 is refused, and a window that starts inside a run of NUL (or
+# 0x01-0x05, 0x0A, 0x0B) bytes of a logged message can decode as fabricated
+# records first. Finding the oldest whole event is roadmap work (2.7.0).
 fn sakshi_ring_read_raw(dst, max_len): i64 {
     var avail = _sk_ring_write;
     if (avail > 4096) { avail = 4096; }
     if (avail > max_len) { avail = max_len; }
-    var start = _sk_ring_write - avail;
-    var ri = 0;
-    while (ri < avail) {
-        store8(dst + ri, load8(&_sk_ring_buf + ((start + ri) & _SK_RING_MASK)));
-        ri = ri + 1;
-    }
+    if (avail < 0) { avail = 0; }     # a negative max_len reads nothing
+    _sk_ring_get(&_sk_ring_buf, _sk_ring_write - avail, dst, avail);
     return avail;
 }
 
@@ -197,7 +204,11 @@ fn sakshi_ring_clear(): i64 {
 }
 
 # Decode one binary event from buf into a text line in dst.
-# Returns total bytes consumed from buf (header + msg), or 0 if not enough data.
+# Returns total bytes consumed from buf (header + msg), or 0 when buf holds less
+# than one event or its header is rejected (a level sakshi never writes, or
+# msg_len > 4084): a wrapped ring's window starts mid-event and is refused (see
+# sakshi_ring_read_raw). The message bytes are copied as they are, control bytes
+# included (CWE-117: strip or escape them before logging untrusted text).
 # Writes text "[timestamp] [LEVEL] msg\n" into dst, returns text len via out_text_len ptr.
 # A line longer than dst_cap is cut to exactly dst_cap bytes ending in "...\n"
 # (2.6.0; until then it lost its newline — see _sk_fmt_end in format.cyr).
@@ -210,22 +221,19 @@ fn sakshi_ring_decode_event(buf, buf_len, dst, dst_cap, out_text_len): i64 {
     # Read header
     var ts = load64(buf);
     var level = load8(buf + 8);
-    var cat = load8(buf + 9);
     var msg_len = load16(buf + 10);
 
     # Reject a header whose level is not one sakshi ever writes. After the ring
     # wraps, sakshi_ring_read_raw hands back a window that starts MID-EVENT, so
     # the first 12 bytes the decoder sees are message payload, not a header —
-    # and payload is caller data. Validating the level against the exact set
-    # _sk_level_str knows (0-5 log, 10-11 span, 255 meta) turns a silent
-    # misparse of arbitrary bytes into a caller-visible "cannot decode", and
-    # makes a forged header planted inside a logged string far harder to land.
-    var lvl_ok = 0;
-    if (level >= 0 && level <= 5) { lvl_ok = 1; }
-    if (level == 10) { lvl_ok = 1; }
-    if (level == 11) { lvl_ok = 1; }
-    if (level == 255) { lvl_ok = 1; }
-    if (lvl_ok == 0) {
+    # and payload is caller data. Validating the level against the set
+    # _sk_level_str knows (0-5 log, 10-11 span, 255 meta; by construction since
+    # 2.6.1) turns a silent misparse of arbitrary bytes into a caller-visible
+    # "cannot decode", and makes a forged header planted inside a logged string
+    # far harder to land.
+    var lstr: i64 = 0;
+    var llen: i64 = 0;
+    if (_sk_level_str(level, &lstr, &llen) == 0) {
         store64(out_text_len, 0);
         return 0;
     }
@@ -242,23 +250,8 @@ fn sakshi_ring_decode_event(buf, buf_len, dst, dst_cap, out_text_len): i64 {
         return 0;
     }
 
-    # Map level to string
-    var lstr: i64 = 0;
-    var llen: i64 = 0;
-    _sk_level_str(level, &lstr, &llen);
-
-    # Format: [timestamp] [LEVEL] msg\n
-    var pos: i64 = 0;
-    if (pos < dst_cap) { store8(dst + pos, 91); pos = pos + 1; }
-    pos = _sk_buf_write_number(dst, pos, dst_cap, ts);
-    if (pos < dst_cap) { store8(dst + pos, 93); pos = pos + 1; }
-    if (pos < dst_cap) { store8(dst + pos, 32); pos = pos + 1; }
-    if (pos < dst_cap) { store8(dst + pos, 91); pos = pos + 1; }
-    pos = _sk_buf_write_string(dst, pos, dst_cap, lstr, llen);
-    if (pos < dst_cap) { store8(dst + pos, 93); pos = pos + 1; }
-    if (pos < dst_cap) { store8(dst + pos, 32); pos = pos + 1; }
-    pos = _sk_buf_write_string(dst, pos, dst_cap, buf + _SK_BIN_HDR_SIZE, msg_len);
-    pos = _sk_fmt_end(dst, pos, dst_cap);
+    # The text target's line: [timestamp] [LEVEL] msg\n
+    var pos = _sk_fmt_line(dst, dst_cap, ts, lstr, llen, buf + _SK_BIN_HDR_SIZE, msg_len);
 
     store64(out_text_len, pos);
     return event_size;
@@ -267,7 +260,7 @@ fn sakshi_ring_decode_event(buf, buf_len, dst, dst_cap, out_text_len): i64 {
 # ================================================================
 # Atomic ring buffer target — multi-producer (lock-free), single-reader
 # ================================================================
-# Roadmap v2.3.0 / upstream-blocked item #4 (interim). Same binary event
+# v2.3.0. Same binary event
 # format and overwrite-oldest (flight-recorder) policy as SK_OUT_BUFFER,
 # but the write cursor is advanced with a single atomic_fetch_add(event_size)
 # reservation instead of a per-byte read-modify-write. That makes the writer
@@ -303,7 +296,6 @@ var _sk_aring_count: i64 = 0;   # atomic event count
 # a gauge, matching _sk_spans_dropped in span.cyr.
 var _sk_aring_dropped: i64 = 0;
 enum _SkARingConst {
-    _SK_ARING_MASK = 0xFFF;
     _SK_ARING_CAP  = 4096;
 }
 
@@ -352,8 +344,8 @@ fn _sk_write_aring_event(ts, level, category, msg, msg_len): i64 {
     #
     # The comment this replaces claimed "a handful of in-flight reservations
     # stay far inside the 4096 B window and cannot alias each other". That is
-    # true only for a handful; at the benchmarked 66 ns/event one unlucky
-    # preemption is enough.
+    # true only for a handful; at about 70 ns/event one unlucky preemption is
+    # enough.
     #
     # Costs ONE atomic_load on the hot path. A single producer can never trip
     # it: after its own fetch_add the cursor is start + event_size, and
@@ -361,7 +353,7 @@ fn _sk_write_aring_event(ts, level, category, msg, msg_len): i64 {
     #
     # ⚠ RESIDUAL WINDOW, stated honestly: this closes the case where we were
     # ALREADY lapped when we woke, which is the one a preemption produces. It
-    # does not close being lapped DURING the byte loops — that needs per-slot
+    # does not close being lapped DURING the copies — that needs per-slot
     # arbitration (a generation stamp per fixed-size slot) or a CAS commit
     # protocol, both of which change the event layout or the cursor semantics
     # and are therefore not patch-release work. Filed for a future minor.
@@ -370,25 +362,15 @@ fn _sk_write_aring_event(ts, level, category, msg, msg_len): i64 {
         return 0;
     }
 
-    # Build the 12-byte header on the stack, then copy it in (byte-by-byte for
-    # wrap safety across the power-of-2 mask).
+    # Build the 12-byte header on the stack, then copy it and the message in,
+    # each in at most two copies across the wrap (_sk_ring_put).
     var hdr[12];
     store64(&hdr, ts);
     store8(&hdr + 8, level);
     store8(&hdr + 9, category);
     store16(&hdr + 10, m_len);
-
-    var hi = 0;
-    while (hi < 12) {
-        store8(&_sk_aring_buf + ((start + hi) & _SK_ARING_MASK), load8(&hdr + hi));
-        hi = hi + 1;
-    }
-
-    var mi = 0;
-    while (mi < m_len) {
-        store8(&_sk_aring_buf + ((start + 12 + mi) & _SK_ARING_MASK), load8(msg + mi));
-        mi = mi + 1;
-    }
+    _sk_ring_put(&_sk_aring_buf, start, &hdr, 12);
+    _sk_ring_put(&_sk_aring_buf, start + 12, msg, m_len);
 
     atomic_fetch_add(&_sk_aring_count, 1);
     return 0;
@@ -396,18 +378,15 @@ fn _sk_write_aring_event(ts, level, category, msg, msg_len): i64 {
 
 # Read the most recent atomic-ring bytes into dst (up to 4096). Thread-safe
 # (single reader): the cursor is loaded atomically. Returns bytes read.
-# Caller must ensure dst has room for at least max_len bytes.
+# Caller must ensure dst has room for at least max_len bytes. After a wrap the
+# window starts mid-event, as for sakshi_ring_read_raw.
 fn sakshi_aring_read_raw(dst, max_len): i64 {
     var w = atomic_load(&_sk_aring_write);
     var avail = w;
     if (avail > _SK_ARING_CAP) { avail = _SK_ARING_CAP; }
     if (avail > max_len) { avail = max_len; }
-    var start = w - avail;
-    var ri = 0;
-    while (ri < avail) {
-        store8(dst + ri, load8(&_sk_aring_buf + ((start + ri) & _SK_ARING_MASK)));
-        ri = ri + 1;
-    }
+    if (avail < 0) { avail = 0; }     # a negative max_len reads nothing
+    _sk_ring_get(&_sk_aring_buf, w - avail, dst, avail);
     return avail;
 }
 
@@ -455,21 +434,28 @@ fn sakshi_aring_clear(): i64 {
 # are not compiled for PE at all.
 # Tracked in issues/archive/2026-06-09-windows-pe-var-syscall-no-reroute.md.
 #
-# NOT SUPPORTED ON macOS either (2.5.0). The Mach-O ESYSXLAT table translates
-# `socket` (41 -> BSD 97) but has NO entry for `sendto` (neither the x86 44 nor
-# the aarch64 206). That asymmetry is worse than a missing pair: the socket call
-# SUCCEEDS and returns a real fd, so sakshi_output_udp reported success and
-# flipped the target, and every event afterwards issued an untranslated syscall
-# number — silently emitting nothing on arm64, and on x86 running an unrelated
-# BSD call or taking SIGSYS. Refused up front below so the caller keeps a
-# working stderr/file target, exactly as the AGNOS branch does.
+# NOT SUPPORTED ON macOS either (2.5.0). Until cyrius 6.6.5 the Mach-O ESYSXLAT
+# table translated `socket` (41 -> BSD 97) but had NO entry for `sendto`. That
+# asymmetry is worse than a missing pair: the socket call SUCCEEDS and returns a
+# real fd, so sakshi_output_udp reported success and flipped the target, and
+# every event afterwards issued an untranslated syscall number. cyrius 6.6.5 and
+# later route sendto on both Mach-O arches; the refusal stays until a run on real
+# arm64 and Intel Macs proves the pair (roadmap). For whoever lifts it: Darwin's
+# sockaddr_in starts with a u8 sin_len and a u8 sin_family, so the Linux layout
+# built below (a u16 family of 2) reads there as sin_len 2, family 0; write
+# Darwin's layout explicitly.
 #
-# NOT SUPPORTED ON cx (cyrius-x bytecode, cxvm) either (2.5.9). cxvm translates
-# guest pointers only for read / write / open and for the two calls it serves
-# from the host (clock_gettime, getrandom); every other number goes to the host
-# kernel raw. So sendto would hand the host a guest offset for both the packet
-# and the sockaddr. Refused up front below, as on Windows; socket and sendto
-# are not defined for cx at all.
+# NOT SUPPORTED ON cx (cyrius-x bytecode, cxvm) either (2.5.9). Since cyrius
+# 6.7.14 cxvm answers any number it does not translate or serve with -38, and
+# since 6.7.15 it serves socket on a Linux host: socket would succeed and sendto
+# answer -38, the same "socket works, sendto does not" trap as macOS. Refused up
+# front below; socket and sendto are not defined for cx at all.
+#
+# NOT SUPPORTED ON AGNOS: it has no BSD socket / sendto.
+#
+# Each refusal returns -1 and leaves the target alone, so the caller keeps its
+# stderr / file target. The body is compiled for CYRIUS_TARGET_LINUX only (x86_64
+# and aarch64 Linux), so a new target gets the refusal, not Linux's numbers.
 var _sk_udp_fd: i64 = 0 - 1;
 
 # sockaddr_in: { sin_family: u16, sin_port: u16, sin_addr: u32, zero: u64 } = 16 bytes
@@ -482,30 +468,14 @@ var _sk_udp_addr: u8[16];
 # ip: 32-bit IPv4 address in network byte order
 # port: 16-bit port in host byte order
 fn sakshi_output_udp(ip, port): i64 {
-    #ifdef CYRIUS_TARGET_AGNOS
-    # agnos has no BSD socket/sendto syscalls — UDP log transport is unavailable.
-    # Return error so the caller keeps the current stderr/file target.
+    #ifndef CYRIUS_TARGET_LINUX
+    # Windows PE, macOS, cx, AGNOS: see the note above.
     return 0 - 1;
     #endif
-    #ifdef CYRIUS_TARGET_MACOS
-    # macOS: socket translates, sendto does not (see the note above). Refuse
-    # rather than hand back a usable-looking fd for a transport that cannot send.
-    return 0 - 1;
-    #endif
-    #ifdef CYRIUS_TARGET_WIN
-    # Windows PE: neither socket nor sendto is routed (see the note above).
-    return 0 - 1;
-    #endif
-    #ifdef CYRIUS_TARGET_CX
-    # cx: cxvm passes socket / sendto to the host untranslated (see above).
-    return 0 - 1;
-    #endif
-    #ifndef CYRIUS_TARGET_AGNOS
-    #ifndef CYRIUS_TARGET_MACOS
-    #ifndef CYRIUS_TARGET_WIN
-    #ifndef CYRIUS_TARGET_CX
-    # socket(AF_INET=2, SOCK_DGRAM=2, 0)
-    var fd = syscall(_SK_SYS_SOCKET, 2, 2, 0);
+    #ifdef CYRIUS_TARGET_LINUX
+    # socket(AF_INET=2, SOCK_DGRAM=2 | SOCK_CLOEXEC=0x80000, 0): close-on-exec,
+    # like the file target.
+    var fd = syscall(_SK_SYS_SOCKET, 2, 524290, 0);
     if (fd < 0) { return fd; }
     # Same fd-leak fix as sakshi_output_file above.
     if (_sk_udp_fd >= 0) { syscall(_SK_SYS_CLOSE, _sk_udp_fd); }
@@ -520,9 +490,6 @@ fn sakshi_output_udp(ip, port): i64 {
 
     _sk_output_target = SK_OUT_UDP;
     return fd;
-    #endif
-    #endif
-    #endif
     #endif
 }
 
@@ -541,6 +508,7 @@ fn sakshi_output_udp_close(): i64 {
 # Packet format: same 12-byte header + message bytes.
 fn _sk_write_udp_event(ts, level, category, msg, msg_len): i64 {
     if (_sk_udp_fd < 0) { return 0; }
+    #ifdef CYRIUS_TARGET_LINUX
 
     # Build packet in a stack buffer (12 header + msg, max 256)
     var pkt[268];
@@ -557,14 +525,7 @@ fn _sk_write_udp_event(ts, level, category, msg, msg_len): i64 {
     _sk_memcpy(&pkt + 12, msg, pkt_msg_len);
 
     var total = 12 + pkt_msg_len;
-    #ifndef CYRIUS_TARGET_AGNOS
-    #ifndef CYRIUS_TARGET_MACOS
-    #ifndef CYRIUS_TARGET_WIN
-    #ifndef CYRIUS_TARGET_CX
     syscall(_SK_SYS_SENDTO, _sk_udp_fd, &pkt, total, 0, &_sk_udp_addr, 16);
-    #endif
-    #endif
-    #endif
     #endif
     return 0;
 }
@@ -578,7 +539,7 @@ fn sakshi_ipv4(a, b, c, d): i64 {
 }
 
 # ================================================================
-# Subscriber hook target — fn-ptr dispatch (roadmap #7, v2.1.0)
+# Subscriber hook target — fn-ptr dispatch (v2.1.0)
 # ================================================================
 # Register a callback fn and route every event through it. Enables
 # downstream consumers (OTel, custom aggregators, in-memory sinks)
@@ -588,14 +549,29 @@ fn sakshi_ipv4(a, b, c, d): i64 {
 #   fn my_hook(ts, level, category, msg, msg_len, sixth)
 #     ts       — monotonic nanoseconds, shared across the event
 #     level    — SK_* log level, or SK_SPAN_ENTER (10) / SK_SPAN_EXIT (11)
-#     category — ERR_CAT_* for log events, 0 for span events
-#     msg      — message / span-name pointer (NOT NUL-terminated)
+#     category — 0 (ERR_CAT_NONE) on every event in 2.6; reserved for an
+#                error-carrying log call (sakshi_log_err, roadmap 2.7.0)
+#     msg      — message / span-name pointer (NOT NUL-terminated). For
+#                SK_SPAN_EXIT it is the pointer the matching enter received.
 #     msg_len  — byte length of msg
 #     sixth    — SPAN events (level >= SK_SPAN_ENTER): the EXIT duration in ns.
 #                LOG events (level <= SK_TRACE): 0, or a **fields block**
 #                pointer — see below. `level` is the discriminator and is
 #                never ambiguous: 0-5 are logs, 10-11 are spans.
 # Return value is ignored.
+#
+# ## Events the hook raises itself (2.6.1)
+#
+# The hook runs synchronously inside the logging call. An event raised while it
+# runs (a log call or a span in the subscriber, say an exporter reporting that
+# its transport is down) is not handed back to it, which would recurse until
+# the stack overflows: it is written as a text line to stderr instead.
+#
+# The guard is one flag for the process, so it applies while the program is
+# single-threaded, which is the hook target's contract. Once the program has
+# started a thread (lib/atomic.cyr's _threads_active), every event goes to the
+# hook as in 2.6.0, whichever thread raises it, and a hook that logs must guard
+# itself. A per-thread guard needs thread-local state (roadmap).
 #
 # ## Fields block (2.4.9)
 #
@@ -611,8 +587,8 @@ fn sakshi_ipv4(a, b, c, d): i64 {
 #   offset 8  + i*32 + 16    value pointer    (NOT NUL-terminated)
 #   offset 8  + i*32 + 24    value byte length
 #
-# No accessor functions are exported on purpose: this is a patch release and
-# adding public symbols would make it a minor one. Read it with `load64`:
+# No accessor functions are exported yet; they arrive with sakshi_log_fields
+# (roadmap 2.7.0). Read it with `load64`:
 #
 #   var n = load64(fields);
 #   var key     = load64(fields + 8 + i * 32);
@@ -633,14 +609,20 @@ fn sakshi_ipv4(a, b, c, d): i64 {
 #
 # fncall6 comes from lib/fnptr.cyr. The generated dist/sakshi.cyr
 # includes it in its requires block (since 2.5.7, cyrius distlib);
-# sibling-checkout consumers get it via this file's include above.
+# builds that include src/lib.cyr (this repo's tests and programs) get it via
+# this file's include above.
 var _sk_emit_hook: i64 = 0;
+# 1 while the hook runs (see "Events the hook raises itself" above).
+var _sk_hook_active: i64 = 0;
 
 # Install a subscriber — all subsequent events are routed to fp.
 # Pass `&my_hook_fn` to register. Implicitly sets target to SK_OUT_HOOK.
+# Returns 0, or -3 when fp is 0: no hook is installed and events are discarded
+# until one is, the code sakshi_set_output(SK_OUT_HOOK) gives for the same state.
 fn sakshi_set_emit_hook(fp): i64 {
     _sk_emit_hook = fp;
     _sk_output_target = SK_OUT_HOOK;
+    if (fp == 0) { return 0 - 3; }
     return 0;
 }
 
@@ -660,9 +642,11 @@ fn sakshi_clear_emit_hook(): i64 {
 # event that passes the level as an instant (`i`), on top of whatever output
 # target is selected: the trace sits beside the log, as a tracing-chrome layer
 # sits beside a fmt layer, and selecting it costs no log line. The file is one
-# JSON array:
+# JSON array. It opens with one metadata record naming the process (2.6.1), so
+# every event record starts with ",\n" and none has to be written first:
 #
 #   [
+#   {"name":"process_name","ph":"M","pid":4242,"tid":4242,"args":{"name":"sakshi"}},
 #   {"name":"solver_step","ph":"B","ts":399284556.701,"pid":4242,"tid":4242},
 #   {"name":"converged","cat":"INFO","ph":"i","s":"t","ts":399284556.912,"pid":4242,"tid":4242},
 #   {"name":"residual","cat":"WARN","ph":"i","s":"t","ts":399284556.950,"pid":4242,"tid":4242,"args":{"iter":"42"}},
@@ -676,63 +660,127 @@ fn sakshi_clear_emit_hook(): i64 {
 #   from another thread lands on its own track. Every other target writes 1 / 1;
 #   sakshi's span stack is single-threaded by contract, so that is one track.
 # - sakshi_log_kv's pair is the instant's "args".
-# - Names are JSON-escaped (", \, control bytes). Bytes >= 0x80 pass through, so
-#   names should be UTF-8. A name over 400 bytes once escaped (an args key over
-#   64, a value over 200) is cut and ends in "...", never inside a UTF-8 sequence.
-# - One write per record, to a file opened O_APPEND, so records never tear. A
-#   trace that is never closed still loads: the format lets the "]" be missing.
+# - Names are JSON-escaped (", \, control bytes). Well-formed UTF-8 passes
+#   through; any other byte >= 0x80 is written as \ufffd (2.6.1), so one stray
+#   byte in a logged message cannot make the file invalid JSON. A name over 400
+#   bytes once escaped (an args key over 64, a value over 200) is cut and ends in
+#   "...", never inside a UTF-8 sequence.
+# - One write per record, to a file opened O_APPEND, so records from different
+#   threads never interleave. A trace that is never closed still loads: the
+#   format lets the "]" be missing. A write the kernel cuts short (full disk,
+#   RLIMIT_FSIZE) ends the trace: nothing more is written to it, and close adds
+#   no "]" after a cut record.
+# - Threads (2.6.1): log events from any thread, and the trace may be closed or
+#   reopened while they log. No record waits on another. Close waits (bounded)
+#   for the records other threads are already writing, then writes "]" and
+#   closes the file. If they have not finished within the bound (a writer
+#   preempted by a higher-priority closer, stalled on a page fault, or
+#   interrupted by the signal handler that is closing), the trace is parked:
+#   left open and without its "]", so a late record still lands in its own
+#   file, and the next close or open finishes it. Until then a new trace cannot
+#   start: sakshi_output_chrome_trace returns -16 (EBUSY).
 # - Not carried: span fields and a span's target. sakshi's spans have neither.
 var _sk_chrome_fd: i64 = 0 - 1;
 var _sk_chrome_pid: i64 = 1;
-# &_sk_chrome_write while a trace is open, else 0. The emit paths call the
-# writer through this pointer, never by name, so the only reference to it is the
-# `&` in sakshi_output_chrome_trace. ⚠ cyrius 6.7.18's DCE still keeps it: it
-# counts every address-taken fn as reachable, even one whose `&` sits in a dead
-# fn. Measured on the x86_64 smoke under CYRIUS_DCE=1: 42,112 B, and 38,016 B
-# with that `&` removed, so a program that never traces carries 4,096 B of JSON
-# writer. Once DCE roots only the `&`s in live fns, this shape drops it.
+# The writer while a trace is open, else 0. The emit paths call it through this
+# pointer, never by name, so the only reference to _sk_chrome_write is the one
+# in sakshi_output_chrome_trace, and a program that never opens a trace should
+# not carry the JSON writer. It is a closure there, not `&_sk_chrome_write`:
+# cyrius DCE (6.7.18) roots every `&fn`, even one inside a dead fn, but a closure
+# has no range of its own, so the call inside it is followed only from a live
+# host. Measured on the x86_64 smoke under CYRIUS_DCE=1: 42,112 B with the `&`,
+# 38,016 B with the closure. If cyrius changes either rule, the cost comes back
+# as size only.
 var _sk_chrome_writer: i64 = 0;
-# Records written to the open trace (atomic): the first goes without a ",".
-var _sk_chrome_records: i64 = 0;
+# Writers between their fd load and the end of their write (atomic). Close
+# finishes a trace only once this is 0.
+var _sk_chrome_busy: i64 = 0;
+# The trace close took off _sk_chrome_fd and has not finished yet (atomic): its
+# fd, or -1. While it is set, no new trace opens, so every writer in flight
+# belongs to it and _sk_chrome_failed describes it.
+var _sk_chrome_parked: i64 = 0 - 1;
+# 0 while every write went through whole; 1 after one wrote nothing, 2 after
+# one was cut. Either way the trace takes nothing more; after 2, no "]".
+var _sk_chrome_failed: i64 = 0;
+
+enum _SkChromeConst {
+    # Bound on close's wait, in polls of an atomic load: a few hundred ms at
+    # most, against microseconds in the normal case.
+    _SK_CHROME_SPIN_MAX = 16777216;
+}
 
 # Start a Trace Event JSON trace at path, replacing any file there. From now on
 # every span and every log event that passes the level is also written to it;
 # the output target does not change. Any trace already open is closed first
 # (with its "]"). Returns the fd, or a negative errno when path cannot be opened,
-# and then no trace is open. Close it with sakshi_output_chrome_trace_close.
+# or -16 (EBUSY) while a closed trace's writers are still finishing (see the
+# header), and then no trace is open. Close it with
+# sakshi_output_chrome_trace_close.
 # path must be a trusted, hardcoded or config-derived value, as for
 # sakshi_output_file.
 fn sakshi_output_chrome_trace(path): i64 {
     sakshi_output_chrome_trace_close();
-    # O_WRONLY | O_CREAT | O_TRUNC | O_APPEND. Per target, as sakshi_output_file:
-    #   Linux / Windows: 1 | 64    | 512   | 1024 = 1601  (PE: CREATE_ALWAYS)
-    #   Darwin (macOS):  1 | 0x200 | 0x400 | 0x8  = 1545
-    #ifdef CYRIUS_TARGET_MACOS
-    var fd = _sk_open(path, 1545, 0x1A4);
-    #endif
-    #ifndef CYRIUS_TARGET_MACOS
-    var fd = _sk_open(path, 1601, 0x1A4);
-    #endif
+    # A parked trace still has writers in flight: they hold its fd and report
+    # into _sk_chrome_failed, so nothing is reset until they are done.
+    if (atomic_load(&_sk_chrome_parked) >= 0) { return 0 - 16; }
+    # _SK_O_TRACE: _SK_O_LOG plus O_TRUNC, per target (syscalls.cyr). PE opens
+    # it CREATE_ALWAYS. Close-on-exec, like the file target.
+    var fd = _sk_open(path, _SK_O_TRACE, 0x1A4);
     if (fd < 0) { return fd; }
     #ifdef CYRIUS_TARGET_LINUX
     _sk_chrome_pid = syscall(_SK_SYS_GETPID);
+    var tid = syscall(_SK_SYS_GETTID);
     #endif
-    atomic_store(&_sk_chrome_records, 0);
-    syscall(_SK_SYS_WRITE, fd, "[\n", 2);
-    _sk_chrome_fd = fd;
-    _sk_chrome_writer = &_sk_chrome_write;
+    #ifndef CYRIUS_TARGET_LINUX
+    var tid = 1;
+    #endif
+    _sk_chrome_failed = 0;
+    # "[" and the metadata record in one write: a header that does not go
+    # through whole leaves no valid array to append to, so the trace then takes
+    # nothing more and gets no "]".
+    var hdr[160];
+    _sk_memcpy(&hdr, "[\n{\"name\":\"process_name\",\"ph\":\"M\",\"pid\":", 40);
+    var hl = _sk_buf_write_number(&hdr, 40, 160, _sk_chrome_pid);
+    _sk_memcpy(&hdr + hl, ",\"tid\":", 7);
+    hl = _sk_buf_write_number(&hdr, hl + 7, 160, tid);
+    _sk_memcpy(&hdr + hl, ",\"args\":{\"name\":\"sakshi\"}}", 26);
+    hl = hl + 26;
+    if (syscall(_SK_SYS_WRITE, fd, &hdr, hl) != hl) { _sk_chrome_failed = 2; }
+    # The reset above is in place before any writer can see the fd.
+    atomic_fence();
+    atomic_store(&_sk_chrome_fd, fd);
+    _sk_chrome_writer = |ts, level, name, name_len, kv| _sk_chrome_write(ts, level, name, name_len, kv);
     return fd;
 }
 
 # Finish the open chrome trace: write its closing "]" and close the file.
-# Returns 0, also when no trace was open.
+# Records other threads are already writing land first. If they do not finish
+# within the bound, the trace is parked (see the header) and finished by the
+# next close or open. Returns 0, also when no trace was open.
 fn sakshi_output_chrome_trace_close(): i64 {
-    if (_sk_chrome_fd < 0) { return 0; }
-    var fd = _sk_chrome_fd;
-    _sk_chrome_writer = 0;
-    _sk_chrome_fd = 0 - 1;
-    syscall(_SK_SYS_WRITE, fd, "\n]\n", 3);
-    syscall(_SK_SYS_CLOSE, fd);
+    var fd = atomic_load(&_sk_chrome_fd);
+    if (fd >= 0) {
+        _sk_chrome_writer = 0;
+        atomic_store(&_sk_chrome_fd, 0 - 1);
+        atomic_store(&_sk_chrome_parked, fd);
+    }
+    var pfd = atomic_load(&_sk_chrome_parked);
+    if (pfd < 0) { return 0; }
+    # With the fence in _sk_chrome_write: either a writer sees fd -1 and backs
+    # out, or this sees it counted in _sk_chrome_busy and waits for it.
+    atomic_fence();
+    var spins = 0;
+    while (atomic_load(&_sk_chrome_busy) != 0 && spins < _SK_CHROME_SPIN_MAX) { spins = spins + 1; }
+    # Writers still in flight hold pfd: closing it now would let the kernel hand
+    # its number to the next open, and their records would land there. Leave it
+    # parked, open and without its "]", for the next close or open.
+    if (atomic_load(&_sk_chrome_busy) != 0) { return 0; }
+    # The writers' _sk_chrome_failed stores come before their busy decrement;
+    # this orders the read after it on aarch64 too.
+    atomic_fence();
+    if (_sk_chrome_failed < 2) { syscall(_SK_SYS_WRITE, pfd, "\n]\n", 3); }
+    syscall(_SK_SYS_CLOSE, pfd);
+    atomic_store(&_sk_chrome_parked, 0 - 1);
     return 0;
 }
 
@@ -769,36 +817,88 @@ fn _sk_json_put(buf, pos, c): i64 {
     return pos + 1;
 }
 
+# Internal: the unit of s that starts at i, for a JSON string. A byte < 0x80 is
+# one unit; so is a whole well-formed UTF-8 sequence (RFC 3629: C2-DF +1,
+# E0 A0-BF +1, E1-EC/EE-EF +2, ED 80-9F +1, F0 90-BF +2, F1-F3 +3, F4 80-8F +2,
+# continuations 80-BF, all inside slen); any other byte is a unit of its own,
+# written as \ufffd. Stores the unit's input length at np and returns the bytes
+# it takes in the output.
+fn _sk_json_unit(s, i, slen, np): i64 {
+    var c = load8(s + i);
+    store64(np, 1);
+    if (c < 0x80) { return _sk_json_esc_len(c); }
+    var n = 0;
+    var lo = 0x80;
+    var hi = 0xBF;
+    if (c >= 0xC2) { n = 2; }
+    if (c >= 0xE0) { n = 3; }
+    if (c >= 0xF0) { n = 4; }
+    if (c > 0xF4) { n = 0; }
+    if (c == 0xE0) { lo = 0xA0; }
+    if (c == 0xED) { hi = 0x9F; }
+    if (c == 0xF0) { lo = 0x90; }
+    if (c == 0xF4) { hi = 0x8F; }
+    if (n == 0) { return 6; }
+    if (i + n > slen) { return 6; }
+    var k = 1;
+    while (k < n) {
+        var b = load8(s + i + k);
+        if (b < lo) { return 6; }
+        if (b > hi) { return 6; }
+        lo = 0x80;
+        hi = 0xBF;
+        k = k + 1;
+    }
+    store64(np, n);
+    return n;
+}
+
 # Internal: write s (slen bytes) into buf at pos as JSON string content, in at
-# most `budget` bytes. When it does not fit, it is cut and ends in "...", and a
-# multi-byte UTF-8 sequence is dropped whole rather than split. Returns new pos.
+# most `budget` bytes. When it does not fit, it is cut between units and ends in
+# "...". Returns new pos.
 fn _sk_json_string(buf, pos, s, slen, budget): i64 {
     if (s == 0 || slen <= 0) { return pos; }
+    # The common case: short, printable ASCII, no " or \. Copied as it is.
+    if (slen <= budget) {
+        var j = 0;
+        while (j < slen) {
+            var c0 = load8(s + j);
+            if (c0 < 32) { break; }
+            if (c0 >= 128) { break; }
+            if (c0 == 34) { break; }
+            if (c0 == 92) { break; }
+            j = j + 1;
+        }
+        if (j == slen) {
+            _sk_memcpy(buf + pos, s, slen);
+            return pos + slen;
+        }
+    }
+    var n = 1;
     var need = 0;
     var i = 0;
     while (i < slen && need <= budget) {
-        need = need + _sk_json_esc_len(load8(s + i));
-        i = i + 1;
+        need = need + _sk_json_unit(s, i, slen, &n);
+        i = i + n;
     }
     var limit = budget;
     if (need > budget) { limit = budget - 3; }
     var used = 0;
     i = 0;
     while (i < slen) {
+        var w = _sk_json_unit(s, i, slen, &n);
+        if (used + w > limit) { break; }
         var c = load8(s + i);
-        var n = _sk_json_esc_len(c);
-        if (used + n > limit) { break; }
-        pos = _sk_json_put(buf, pos, c);
-        used = used + n;
-        i = i + 1;
+        if (c < 0x80) { pos = _sk_json_put(buf, pos, c); }
+        if (c >= 0x80) {
+            if (n == 1) { _sk_memcpy(buf + pos, "\\ufffd", 6); }
+            if (n > 1) { _sk_memcpy(buf + pos, s + i, n); }
+            pos = pos + w;
+        }
+        used = used + w;
+        i = i + n;
     }
     if (i < slen) {
-        # Cut. When s[i] continues a UTF-8 sequence, the bytes of it already
-        # written (each copied as one byte) go too, lead byte included.
-        if ((load8(s + i) & 0xC0) == 0x80) {
-            while (i > 0 && (load8(s + i - 1) & 0xC0) == 0x80) { i = i - 1; pos = pos - 1; }
-            if (i > 0 && load8(s + i - 1) >= 0xC0) { i = i - 1; pos = pos - 1; }
-        }
         _sk_memcpy(buf + pos, "...", 3);
         pos = pos + 3;
     }
@@ -812,16 +912,17 @@ fn _sk_json_string(buf, pos, s, slen, budget): i64 {
 # "args":{key:val}. Sizes: the fixed parts take at most 139 bytes and the
 # strings at most 400 + 64 + 200, inside the 1024-byte record (803 at most).
 fn _sk_chrome_write(ts, level, name, name_len, kv): i64 {
-    var fd = _sk_chrome_fd;
-    if (fd < 0) { return 0; }
-    var rec[1024];
-    var pos = 0;
-    if (atomic_fetch_add(&_sk_chrome_records, 1) > 0) {
-        _sk_memcpy(&rec, ",\n", 2);
-        pos = 2;
+    atomic_fetch_add(&_sk_chrome_busy, 1);
+    atomic_fence();
+    var fd = atomic_load(&_sk_chrome_fd);
+    if (fd < 0 || _sk_chrome_failed != 0) {
+        atomic_fetch_add(&_sk_chrome_busy, 0 - 1);
+        return 0;
     }
-    _sk_memcpy(&rec + pos, "{\"name\":\"", 9);
-    pos = _sk_json_string(&rec, pos + 9, name, name_len, 400);
+    var rec[1024];
+    # Every record follows the metadata record open wrote, so each starts ",".
+    _sk_memcpy(&rec, ",\n{\"name\":\"", 11);
+    var pos = _sk_json_string(&rec, 11, name, name_len, 400);
     if (level == SK_SPAN_ENTER) {
         _sk_memcpy(&rec + pos, "\",\"ph\":\"B\"", 10);
         pos = pos + 10;
@@ -870,7 +971,12 @@ fn _sk_chrome_write(ts, level, name, name_len, kv): i64 {
     }
     store8(&rec + pos, 125);    # }
     pos = pos + 1;
-    syscall(_SK_SYS_WRITE, fd, &rec, pos);
+    if (_sk_chrome_failed == 0) {
+        var n = syscall(_SK_SYS_WRITE, fd, &rec, pos);
+        if (n > 0 && n < pos) { atomic_store(&_sk_chrome_failed, 2); }
+        if (n <= 0) { atomic_cas(&_sk_chrome_failed, 0, 1); }
+    }
+    atomic_fetch_add(&_sk_chrome_busy, 0 - 1);
     return 0;
 }
 
@@ -885,7 +991,8 @@ fn _sk_write(buf, len): i64 {
     return _sk_write_stderr(buf, len);
 }
 
-# Level-to-string helper using match
+# Level-to-string helper using match. Returns 1 for a level sakshi writes (0-5,
+# 10-11, 255), and 0, with "?????", for any other.
 fn _sk_level_str(level, out_str, out_len): i64 {
     match level {
         0  => { store64(out_str, "FATAL"); store64(out_len, 5); }
@@ -897,9 +1004,9 @@ fn _sk_level_str(level, out_str, out_len): i64 {
         10 => { store64(out_str, "ENTER"); store64(out_len, 5); }
         11  => { store64(out_str, "EXIT");  store64(out_len, 4); }
         255 => { store64(out_str, "META");  store64(out_len, 4); }
-        _   => { store64(out_str, "?????"); store64(out_len, 5); }
+        _   => { store64(out_str, "?????"); store64(out_len, 5); return 0; }
     }
-    return 0;
+    return 1;
 }
 
 # Event write — used by trace.cyr for ring buffer and UDP (binary),
@@ -907,18 +1014,39 @@ fn _sk_level_str(level, out_str, out_len): i64 {
 # writes the event to an open chrome trace (2.6.0).
 fn _sk_emit(level, category, msg, msg_len): i64 {
     var ts = _sk_now_ns();
-    if (_sk_chrome_writer != 0) { fncall5(_sk_chrome_writer, ts, level, msg, msg_len, 0); }
-    return _sk_emit_ts(ts, level, category, msg, msg_len);
+    # Read the pointer once: a close on another thread can zero it between a
+    # test and a second read, and fncall5(0) would jump to address 0.
+    var cw = _sk_chrome_writer;
+    if (cw != 0) { fncall5(cw, ts, level, msg, msg_len, 0); }
+    return _sk_emit_ts(ts, level, category, msg, msg_len, 0);
 }
 
-# Event write to the output target at a timestamp the caller read. sakshi_log_kv
-# calls it directly, having written its own chrome trace record (with "args").
-fn _sk_emit_ts(ts, level, category, msg, msg_len): i64 {
+# Event write to the output target at a timestamp the caller read: the one
+# target dispatch every log and span event goes through (2.6.1; spans had a
+# copy of it). sixth is 0 for a log event and the EXIT duration for a span: the
+# hook's sixth argument, and the text line's "(Nns)". sakshi_log_kv calls this
+# directly, having written its own chrome trace record (with "args").
+fn _sk_emit_ts(ts, level, category, msg, msg_len, sixth): i64 {
     if (_sk_output_target == SK_OUT_HOOK) {
-        if (_sk_emit_hook != 0) {
-            fncall6(_sk_emit_hook, ts, level, category, msg, msg_len, 0);
+        var hk = _sk_emit_hook;
+        # The re-entrancy guard is one flag for the process, so it holds only
+        # while the program is single-threaded (lib/atomic.cyr's _threads_active,
+        # set by every thread_create before its thread runs). Once threads
+        # exist it cannot tell this thread's re-entry from another thread's
+        # event, so the hook is called as in 2.6.0.
+        if (_threads_active != 0) {
+            if (hk != 0) { fncall6(hk, ts, level, category, msg, msg_len, sixth); }
+            return 0;
         }
-        return 0;
+        if (_sk_hook_active == 0) {
+            if (hk != 0) {
+                _sk_hook_active = 1;
+                fncall6(hk, ts, level, category, msg, msg_len, sixth);
+                _sk_hook_active = 0;
+            }
+            return 0;
+        }
+        # Raised by the hook itself: falls through to the text line (stderr).
     }
     if (_sk_output_target == SK_OUT_BUFFER) {
         return _sk_write_ring_event(ts, level, category, msg, msg_len);
@@ -929,40 +1057,24 @@ fn _sk_emit_ts(ts, level, category, msg, msg_len): i64 {
     if (_sk_output_target == SK_OUT_UDP) {
         return _sk_write_udp_event(ts, level, category, msg, msg_len);
     }
-    # Text targets — format and write
+    # Text targets — format and write. The tag is the level name, or ENTER /
+    # EXIT for a span; a span EXIT line ends in its duration.
     var buf[256];
-    var level_str: i64 = 0;
-    var level_len: i64 = 0;
-    _sk_level_str(level, &level_str, &level_len);
-    var len = _sk_fmt_line(&buf, 256, ts, level_str, level_len, msg, msg_len);
+    var tag: i64 = 0;
+    var tag_len: i64 = 0;
+    _sk_level_str(level, &tag, &tag_len);
+    var len = _sk_fmt_span(&buf, 256, ts, tag, tag_len, msg, msg_len, sixth);
     _sk_write(&buf, len);
     return 0;
 }
 
-# Span emit — binary for buffer/UDP, text for stderr/file, and a B / E record to
-# an open chrome trace (2.6.0).
+# Span emit: a B / E record to an open chrome trace (2.6.0), then the target.
+# level is SK_SPAN_ENTER or SK_SPAN_EXIT; elapsed_ns is 0 on ENTER.
 # ts: caller-supplied (span_enter/span_exit already read the clock).
-fn _sk_emit_span(ts, action_level, action_str, action_len, name, name_len, elapsed_ns): i64 {
-    if (_sk_chrome_writer != 0) { fncall5(_sk_chrome_writer, ts, action_level, name, name_len, 0); }
-    if (_sk_output_target == SK_OUT_HOOK) {
-        if (_sk_emit_hook != 0) {
-            fncall6(_sk_emit_hook, ts, action_level, 0, name, name_len, elapsed_ns);
-        }
-        return 0;
-    }
-    if (_sk_output_target == SK_OUT_BUFFER) {
-        return _sk_write_ring_event(ts, action_level, 0, name, name_len);
-    }
-    if (_sk_output_target == SK_OUT_ATOMIC_RING) {
-        return _sk_write_aring_event(ts, action_level, 0, name, name_len);
-    }
-    if (_sk_output_target == SK_OUT_UDP) {
-        return _sk_write_udp_event(ts, action_level, 0, name, name_len);
-    }
-    var buf[256];
-    var len = _sk_fmt_span(&buf, 256, ts, action_str, action_len, name, name_len, elapsed_ns);
-    _sk_write(&buf, len);
-    return 0;
+fn _sk_emit_span(ts, level, name, name_len, elapsed_ns): i64 {
+    var cw = _sk_chrome_writer;     # read once, as in _sk_emit
+    if (cw != 0) { fncall5(cw, ts, level, name, name_len, 0); }
+    return _sk_emit_ts(ts, level, 0, name, name_len, elapsed_ns);
 }
 
 # ================================================================

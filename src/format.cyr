@@ -6,59 +6,26 @@
 # Primitives
 # ================================================================
 
-# Copy n bytes from src to dst (8-byte bulk + byte remainder)
+# Copy n bytes from src to dst: 8-byte chunks, then one 4-, 2- and 1-byte step
+# for the remainder (2.6.1; it was a byte loop, which dominated the short copies
+# sakshi makes most: a 12-byte header, a level name, a number). Front to back,
+# each chunk loaded before it is stored, so it is also safe when dst <= src.
 fn _sk_memcpy(dst, src, n): i64 {
     var i: i64 = 0;
     while (i + 8 <= n) {
         store64(dst + i, load64(src + i));
         i = i + 8;
     }
-    while (i < n) {
-        store8(dst + i, load8(src + i));
-        i = i + 1;
+    if (i + 4 <= n) {
+        store32(dst + i, load32(src + i));
+        i = i + 4;
     }
+    if (i + 2 <= n) {
+        store16(dst + i, load16(src + i));
+        i = i + 2;
+    }
+    if (i < n) { store8(dst + i, load8(src + i)); }
     return dst;
-}
-
-# ================================================================
-# Integer formatting
-# ================================================================
-
-# Convert integer to decimal string in buffer, return length written.
-# Buffer must be at least 24 bytes.
-fn _sk_fmt_int(n, buf): i64 {
-    var bi = 23;
-    var neg: i64 = 0;
-    # i64::MIN: `n = 0 - n` is a NO-OP there (two's-complement abs overflows back to
-    # itself), so n stayed negative, both the `n == 0` guard and a `n > 0` loop were
-    # skipped, and this emitted the sign byte and NOTHING ELSE — length 1, the string
-    # "-". Keep the sign FLAG, never negate n, extract digits from the negative value
-    # and negate each digit. `!= 0` is the load-bearing half. `/` and `%` truncate
-    # toward zero on x86, aarch64 and cx (all three verified).
-    # Same defect and same fix as cyrius 6.5.8's lib/fmt.cyr sweep; this is the
-    # upstream half of it. sakshi 2.4.8.
-    if (n < 0) { neg = 1; }
-    if (n == 0) { store8(buf + bi, 48); bi = bi - 1; }
-    # ONE division per digit, not two. This was `d = n % 10; ... n = n / 10;`,
-    # which emits two 64-bit idiv for every digit — and a ns timestamp is 14+
-    # digits, on the text hot path, twice per span EXIT line. Both `/` and `%`
-    # truncate toward zero, so `n - (n/10)*10` is exactly `n % 10` for every i64
-    # including negatives, and the `d < 0` negate-the-digit fix above (the 2.4.8
-    # i64::MIN defect) is preserved unchanged.
-    while (n != 0) {
-        var q = n / 10;
-        var d = n - q * 10;
-        if (d < 0) { d = 0 - d; }
-        store8(buf + bi, 48 + d); bi = bi - 1; n = q;
-    }
-    if (neg == 1) { store8(buf + bi, 45); bi = bi - 1; }
-    var len = 23 - bi;
-    var src = bi + 1;
-    for (var si = 0; si < len; si = si + 1) {
-        store8(buf + si, load8(buf + src + si));
-    }
-    store8(buf + len, 0);
-    return len;
 }
 
 # ================================================================
@@ -76,30 +43,53 @@ fn _sk_fmt_int(n, buf): i64 {
 # A suffix-named sibling must be the SAME-arity type variant of its base or not
 # carry the suffix at all. See bayan CHANGELOG [1.3.0] for the same defect live.
 # ================================================================
+#
+# The digits go right to left into a 24-byte scratch (i64::MIN is 20 bytes with
+# its sign) and are copied once, from where they start (2.6.1; until then
+# _sk_fmt_int shifted them to offset 0 and NUL-terminated them, then they were
+# copied a byte at a time again).
+#
+# i64::MIN: `n = 0 - n` is a NO-OP there (two's-complement abs overflows back to
+# itself). So n is never negated: the digits are taken from the negative value
+# and each one is negated. `/` truncates toward zero on x86, aarch64 and cx (all
+# three verified), so `n - (n / 10) * 10` is exactly `n % 10` for every i64,
+# with ONE division per digit. (sakshi 2.4.8, the same fix as cyrius 6.5.8's
+# lib/fmt.cyr sweep.)
 fn _sk_buf_write_number(buf, pos, cap, val): i64 {
     var tmp[24];
-    var tlen = _sk_fmt_int(val, &tmp);
-    var ti = 0;
-    while (ti < tlen && pos < cap) {
-        store8(buf + pos, load8(&tmp + ti));
-        pos = pos + 1;
-        ti = ti + 1;
+    var bi = 24;
+    var n = val;
+    if (n == 0) {
+        bi = bi - 1;
+        store8(&tmp + bi, 48);
     }
-    return pos;
+    while (n != 0) {
+        var q = n / 10;
+        var d = n - q * 10;
+        if (d < 0) { d = 0 - d; }
+        bi = bi - 1;
+        store8(&tmp + bi, 48 + d);
+        n = q;
+    }
+    if (val < 0) {
+        bi = bi - 1;
+        store8(&tmp + bi, 45);
+    }
+    return _sk_buf_write_string(buf, pos, cap, &tmp + bi, 24 - bi);
 }
 
 # Internal: write a string into buf at pos, respecting cap. Returns new pos.
 # Was `_sk_write_str` until 2.4.7 — see the naming note on _sk_buf_write_number
 # above; `_str` is a reserved cyrius overload-dispatch suffix and this fn is not
 # a type-variant of `_sk_write`.
+# Copies min(slen, cap - pos) bytes in one _sk_memcpy (2.6.1; it was a byte
+# loop); a negative slen or a full buffer copies nothing.
 fn _sk_buf_write_string(buf, pos, cap, s, slen): i64 {
-    var wi = 0;
-    while (wi < slen && pos < cap) {
-        store8(buf + pos, load8(s + wi));
-        pos = pos + 1;
-        wi = wi + 1;
-    }
-    return pos;
+    var n = cap - pos;
+    if (slen < n) { n = slen; }
+    if (n <= 0) { return pos; }
+    _sk_memcpy(buf + pos, s, n);
+    return pos + n;
 }
 
 # ================================================================
@@ -123,6 +113,12 @@ fn _sk_buf_write_string(buf, pos, cap, s, slen): i64 {
 # bytes: the content's last 3 kept bytes become "..." (when cap >= 4), and the
 # last byte is the newline. A reader can then tell the line is not the whole
 # message. cap <= 0 writes nothing; the writers never let pos pass cap.
+#
+# 2.6.1: the kept content never ends inside a multi-byte UTF-8 sequence. When
+# the marker takes the continuation bytes of a sequence whose lead byte would be
+# kept, that partial sequence is dotted out too, so a cut line of UTF-8 text is
+# still valid UTF-8 (strict decoders reject or drop a dangling lead byte). The
+# line stays exactly cap bytes.
 fn _sk_fmt_end(buf, pos, cap): i64 {
     if (cap <= 0) { return 0; }
     if (pos < cap) {
@@ -130,6 +126,23 @@ fn _sk_fmt_end(buf, pos, cap): i64 {
         return pos + 1;
     }
     if (cap >= 4) {
+        # j: the lead byte of the sequence the last kept byte belongs to, at
+        # most 3 continuation bytes back.
+        var j = cap - 5;
+        var stop = cap - 8;
+        if (stop < 0) { stop = 0; }
+        while (j > stop && (load8(buf + j) & 0xC0) == 0x80) { j = j - 1; }
+        if (j >= 0) {
+            var lead = load8(buf + j);
+            if (lead >= 0xC0) {
+                var need = 2;
+                if (lead >= 0xE0) { need = 3; }
+                if (lead >= 0xF0) { need = 4; }
+                if (cap - 4 - j < need) {
+                    while (j < cap - 4) { store8(buf + j, 46); j = j + 1; }
+                }
+            }
+        }
         store8(buf + cap - 4, 46);
         store8(buf + cap - 3, 46);
         store8(buf + cap - 2, 46);
@@ -202,7 +215,7 @@ fn _sk_fmt_span(buf, cap, ts, action, action_len, name, name_len, elapsed_ns): i
 # Layout (12 bytes):
 #   [0:7]  timestamp_ns  (u64)  — monotonic nanoseconds
 #   [8]    level         (u8)   — log level enum value
-#   [9]    category      (u8)   — error category or 0
+#   [9]    category      (u8)   — 0 on every event sakshi writes in 2.6; reserved
 #   [10:11] msg_len      (u16)  — length of following message bytes
 # Followed by msg_len bytes of message data (variable length).
 # Total event size: 12 + msg_len

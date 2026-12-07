@@ -1,6 +1,15 @@
 # Test: sakshi — spans, ring buffer, UDP, binary decode, error codes, trace
 # CI's build-cx lane also builds this file with cycc_cx and runs it on cxvm
 # (2.5.9): the cycle-counter groups are fenced off cx and a cx group replaces them.
+# On an x86 host without an invariant TSC (`qemu-x86_64 -cpu qemu64`) they give
+# way to a reference-clock group (2.6.1). The UDP, file read-back and
+# close-on-exec groups run on Linux (x86_64 and aarch64), where the UDP target
+# exists and getpid names a per-process file; elsewhere the UDP refusal runs.
+#
+# Every top-level buffer below is `var x: u8[N]`, N bytes (2.6.1). A bare
+# top-level `var x[N]` is N 8-byte slots: until 2.6.1 a write past a cap here
+# landed in the buffer's own slack, and every build warned of 279 KB of static
+# data.
 include "lib/string.cyr"
 include "lib/fmt.cyr"
 include "lib/assert.cyr"
@@ -10,7 +19,10 @@ include "src/lib.cyr"
 
 # Taken before ANY sakshi call, so before _sk_clock_init has run: the clock
 # groups at the end check that a counter reading from before calibration still
-# converts to the reference time it was taken at (2.5.4).
+# converts to the reference time it was taken at (2.5.4). Reference reads on
+# both sides of it, so a preemption between two reads widens the bracket
+# rather than failing the row (2.6.1).
+var pre_cal_ref0 = _sk_clock_now_ns_raw();
 var pre_cal_ticks = _sk_now_ticks();
 var pre_cal_ref = _sk_clock_now_ns_raw();
 
@@ -118,12 +130,12 @@ assert_eq(sakshi_ring_event_count(), 3, "3 events (1 meta + 2 log)");
 assert_gt(sakshi_ring_len(), 0, "ring has bytes");
 
 test_group("ring buffer read");
-var raw[4096];
+var raw: u8[4096];
 var n = sakshi_ring_read_raw(&raw, 4096);
 assert_gt(n, 0, "read_raw > 0");
 
 test_group("ring buffer decode");
-var text[256];
+var text: u8[256];
 var text_len: i64 = 0;
 var consumed = sakshi_ring_decode_event(&raw, n, &text, 256, &text_len);
 assert_gt(consumed, 0, "decode consumed > 0");
@@ -145,7 +157,7 @@ test_group("ring buffer oversized message is clamped, not desynced");
 # the ring and sakshi_ring_decode_event rejected everything from there on.
 # _sk_write_aring_event and _sk_write_udp_event both clamped already; the ring
 # writer did not. It now caps at 4084 = 4096 ring - 12 header.
-var bigmsg[5000];
+var bigmsg: u8[5000];
 for (var bi = 0; bi < 5000; bi = bi + 1) { store8(&bigmsg + bi, 65); }
 
 sakshi_ring_clear();
@@ -153,13 +165,13 @@ sakshi_set_output(SK_OUT_BUFFER);
 sakshi_info(&bigmsg, 5000);
 sakshi_set_output(SK_OUT_STDERR);
 
-var oraw[4096];
+var oraw: u8[4096];
 var on = sakshi_ring_read_raw(&oraw, 4096);
 assert_gt(on, 0, "oversized event left bytes in the ring");
 
 # The decoder must ACCEPT it — before the clamp the header said 5000, which
 # trips the decoder's `msg_len > 4084` guard and returns 0 (undecodable ring).
-var otext[4200];
+var otext: u8[4200];
 var otext_len = 0;
 var oconsumed = sakshi_ring_decode_event(&oraw, on, &otext, 4200, &otext_len);
 assert_gt(oconsumed, 0, "oversized event still decodes");
@@ -181,20 +193,20 @@ test_group("wrapped ring does not decode payload as a header");
 # groups above write ~60 bytes and never reach 4096.
 sakshi_ring_clear();
 sakshi_set_output(SK_OUT_BUFFER);
-var filler[200];
+var filler: u8[200];
 for (var fi = 0; fi < 200; fi = fi + 1) { store8(&filler + fi, 90); }
 # 40 x (12 + 200) = 8480 bytes: wraps the 4096-byte ring twice over.
 for (var ei = 0; ei < 40; ei = ei + 1) { sakshi_info(&filler, 200); }
 sakshi_set_output(SK_OUT_STDERR);
 assert_gt(sakshi_ring_len(), 4095, "ring is full after wrapping");
 
-var wraw[4096];
+var wraw: u8[4096];
 var wn = sakshi_ring_read_raw(&wraw, 4096);
 assert_eq(wn, 4096, "wrapped read returns a full window");
 
 # The window starts mid-event, so byte 8 is payload (90 = 'Z'), not a real
 # level. The decoder must refuse rather than emit a line built from log bytes.
-var wtext[512];
+var wtext: u8[512];
 var wtext_len = 0;
 var wconsumed = sakshi_ring_decode_event(&wraw, wn, &wtext, 512, &wtext_len);
 assert_eq(load8(&wraw + 8), 90, "byte 8 of a wrapped window is payload, not a level");
@@ -211,7 +223,7 @@ test_group("decode rejects a plausible-looking header with an impossible level")
 # before the level check the decoder happily rendered four bytes of caller data
 # as a log line — which is what a forged header planted inside a logged string
 # looks like once the ring wraps onto it.
-var forged[32];
+var forged: u8[32];
 store64(&forged, 123456789);        # ts
 store8(&forged + 8, 90);            # level: not 0-5, 10, 11 or 255
 store8(&forged + 9, 0);             # category
@@ -220,7 +232,7 @@ store8(&forged + 12, 80);
 store8(&forged + 13, 87);
 store8(&forged + 14, 78);
 store8(&forged + 15, 68);
-var ftext[128];
+var ftext: u8[128];
 var ftext_len = 0;
 assert_eq(sakshi_ring_decode_event(&forged, 16, &ftext, 128, &ftext_len), 0,
   "impossible level rejected even with a plausible msg_len");
@@ -239,9 +251,9 @@ sakshi_ring_clear();
 sakshi_set_output(SK_OUT_BUFFER);
 sakshi_info("well formed", 11);
 sakshi_set_output(SK_OUT_STDERR);
-var graw[4096];
+var graw: u8[4096];
 var gn = sakshi_ring_read_raw(&graw, 4096);
-var gtext[256];
+var gtext: u8[256];
 var gtext_len = 0;
 assert_gt(sakshi_ring_decode_event(&graw, gn, &gtext, 256, &gtext_len), 0, "valid event still decodes");
 
@@ -257,9 +269,9 @@ test_group("a text line that fills its buffer keeps its newline");
 #
 # "[12345] [INFO] " is 15 bytes, so a 240-byte message is 255 content bytes plus
 # the newline: the longest line that fits.
-var nl_msg[320];
+var nl_msg: u8[320];
 for (var nli = 0; nli < 320; nli = nli + 1) { store8(&nl_msg + nli, 120); }
-var nl_buf[256];
+var nl_buf: u8[256];
 assert_eq(_sk_fmt_line(&nl_buf, 256, 12345, "INFO", 4, &nl_msg, 9), 25, "a short line: 15 + 9 + newline");
 assert_eq(load8(&nl_buf + 23), 120, "a short line ends in its last message byte");
 assert_eq(load8(&nl_buf + 24), 10, "then its newline, as before 2.6.0");
@@ -300,7 +312,7 @@ assert_eq(load8(&nl_buf + 255), 10, "EXIT keeps its newline");
 # the same cut sooner. The forged INFO event above, "[123456789] [INFO] PWND",
 # is 23 bytes plus the newline.
 store8(&forged + 8, 3);
-var nl_dst[32];
+var nl_dst: u8[32];
 var nl_dlen = 0;
 sakshi_ring_decode_event(&forged, 16, &nl_dst, 24, &nl_dlen);
 assert_eq(nl_dlen, 24, "decode into exactly the line's size: whole");
@@ -317,6 +329,300 @@ sakshi_ring_decode_event(&forged, 16, &nl_dst, 0, &nl_dlen);
 assert_eq(nl_dlen, 0, "a 0-byte dst gets nothing");
 
 # ================================================================
+# A cut line stays valid UTF-8 (2.6.1)
+# ================================================================
+test_group("a cut text line is valid UTF-8, whatever the script");
+
+# The 2.6.0 marker wrote "..." over the last three kept bytes without looking at
+# UTF-8, so a line cut inside a multi-byte sequence kept its lead byte and lost
+# the rest: invalid UTF-8, which strict readers reject (journalctl shows the
+# record as a blob). With a 3-byte script that was 2 cuts in 3. Now the partial
+# sequence is dotted out too, and the line is still exactly cap bytes.
+
+# 1 when buf[0, n) is well-formed UTF-8 (RFC 3629: no overlong form, no
+# surrogate, nothing past U+10FFFF, no sequence cut short).
+fn _u8_valid(buf, n): i64 {
+    var i = 0;
+    while (i < n) {
+        var c = load8(buf + i);
+        var k = 0 - 1;
+        if (c < 0x80) { k = 0; }
+        if (c >= 0xC2 && c <= 0xDF) { k = 1; }
+        if (c >= 0xE0 && c <= 0xEF) { k = 2; }
+        if (c >= 0xF0 && c <= 0xF4) { k = 3; }
+        if (k < 0) { return 0; }
+        if (i + k >= n) { return 0; }
+        var lo = 0x80;
+        var hi = 0xBF;
+        if (c == 0xE0) { lo = 0xA0; }
+        if (c == 0xED) { hi = 0x9F; }
+        if (c == 0xF0) { lo = 0x90; }
+        if (c == 0xF4) { hi = 0x8F; }
+        var j = 1;
+        while (j <= k) {
+            var b = load8(buf + i + j);
+            if (b < lo || b > hi) { return 0; }
+            lo = 0x80;
+            hi = 0xBF;
+            j = j + 1;
+        }
+        i = i + k + 1;
+    }
+    return 1;
+}
+
+# A message of 150 code points of an l-byte script after p ASCII bytes, so it is
+# cut at every cap tried: U+00E9 (C3 A9), U+0938 (E0 A4 B8), U+1F600 (F0 9F 98 80).
+var ut_msg: u8[640];
+var ut_len: i64 = 0;
+var ut_buf: u8[320];
+fn _ut_make(l, p): i64 {
+    var i = 0;
+    while (i < p) {
+        store8(&ut_msg + i, 97);
+        i = i + 1;
+    }
+    var k = 0;
+    while (k < 150) {
+        if (l == 2) {
+            store8(&ut_msg + i, 0xC3);
+            store8(&ut_msg + i + 1, 0xA9);
+        }
+        if (l == 3) {
+            store8(&ut_msg + i, 0xE0);
+            store8(&ut_msg + i + 1, 0xA4);
+            store8(&ut_msg + i + 2, 0xB8);
+        }
+        if (l == 4) {
+            store8(&ut_msg + i, 0xF0);
+            store8(&ut_msg + i + 1, 0x9F);
+            store8(&ut_msg + i + 2, 0x98);
+            store8(&ut_msg + i + 3, 0x80);
+        }
+        i = i + l;
+        k = k + 1;
+    }
+    ut_len = i;
+    return i;
+}
+
+# 1 when a line of n bytes is a cut line of cap bytes: valid UTF-8, ending "...\n".
+fn _ut_cut_ok(buf, n, cap): i64 {
+    if (n != cap) { return 0; }
+    if (_u8_valid(buf, n) == 0) { return 0; }
+    return memeq(buf + n - 4, "...\n", 4);
+}
+
+# Bad lines for an l-byte script: every prefix 0-3 against every cap 4-259 puts
+# the cut at every offset inside a sequence, through _sk_fmt_line and through
+# _sk_fmt_span with an EXIT duration.
+fn _ut_bad(l): i64 {
+    var bad = 0;
+    var p = 0;
+    while (p < 4) {
+        _ut_make(l, p);
+        var cap = 4;
+        while (cap < 260) {
+            var n = _sk_fmt_line(&ut_buf, cap, 12345, "INFO", 4, &ut_msg, ut_len);
+            if (_ut_cut_ok(&ut_buf, n, cap) == 0) { bad = bad + 1; }
+            n = _sk_fmt_span(&ut_buf, cap, 12345, "EXIT", 4, &ut_msg, ut_len, 777);
+            if (_ut_cut_ok(&ut_buf, n, cap) == 0) { bad = bad + 1; }
+            cap = cap + 1;
+        }
+        p = p + 1;
+    }
+    return bad;
+}
+assert_eq(_ut_bad(2), 0, "a 2-byte script: 2048 cut lines, all valid UTF-8, cap bytes, ending ...");
+assert_eq(_ut_bad(3), 0, "a 3-byte script: the same");
+assert_eq(_ut_bad(4), 0, "a 4-byte script: the same");
+
+# The decoder cuts at the caller's dst_cap the same way: "[123456789] [INFO] a"
+# then 3-byte sequences, cut at 100.
+var ut_ev: u8[640];
+_ut_make(3, 1);
+store64(&ut_ev, 123456789);
+store8(&ut_ev + 8, SK_INFO);
+store8(&ut_ev + 9, 0);
+store16(&ut_ev + 10, ut_len);
+_sk_memcpy(&ut_ev + 12, &ut_msg, ut_len);
+var ut_tl: i64 = 0;
+assert_eq(sakshi_ring_decode_event(&ut_ev, 12 + ut_len, &ut_buf, 100, &ut_tl), 12 + ut_len, "decode consumes it");
+assert_eq(_ut_cut_ok(&ut_buf, ut_tl, 100), 1, "and its 100-byte line is valid UTF-8, ending ...");
+
+# ================================================================
+# Nothing is written past a cap (2.6.1)
+# ================================================================
+test_group("nothing is written past a cap, or before the buffer");
+
+# The cut-line rows above read only bytes inside the cap, so a formatter that
+# wrote one byte past it, or one before the buffer in the UTF-8 walk-back,
+# passed them all. Here each buffer has 32 canary bytes on either side, checked
+# after every call, at every cap from 0 to 259. The fuzz/ harnesses do the same
+# with random input, under --poison.
+var cv_area: u8[400];
+fn _cv_fill(n): i64 {
+    var i = 0;
+    while (i < n) {
+        store8(&cv_area + i, 0xEE);
+        i = i + 1;
+    }
+    return 0;
+}
+
+# 1 when cv_area[from, to) still holds the canary.
+fn _cv_intact(from, to): i64 {
+    var i = from;
+    while (i < to) {
+        if (load8(&cv_area + i) != 0xEE) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+# Calls, at caps 0-259, that returned a length past cap, touched a canary, or
+# ended a non-empty line in anything but a newline. kind: 0 _sk_fmt_line,
+# 1 _sk_fmt_span ENTER, 2 _sk_fmt_span EXIT (777 ns), 3 _sk_fmt_line of 4-byte
+# UTF-8 (ut_msg), 4 _sk_fmt_line at ts i64::MIN, cut inside the number.
+fn _cv_bad(kind): i64 {
+    var bad = 0;
+    var cap = 0;
+    while (cap < 260) {
+        _cv_fill(cap + 64);
+        var buf = &cv_area + 32;
+        var n = 0 - 1;
+        if (kind == 0) { n = _sk_fmt_line(buf, cap, 12345, "INFO", 4, &nl_msg, 300); }
+        if (kind == 1) { n = _sk_fmt_span(buf, cap, 12345, "ENTER", 5, &nl_msg, 300, 0); }
+        if (kind == 2) { n = _sk_fmt_span(buf, cap, 12345, "EXIT", 4, &nl_msg, 300, 777); }
+        if (kind == 3) { n = _sk_fmt_line(buf, cap, 12345, "INFO", 4, &ut_msg, ut_len); }
+        if (kind == 4) { n = _sk_fmt_line(buf, cap, 0 - 9223372036854775807 - 1, "INFO", 4, &nl_msg, 300); }
+        var ok = 1;
+        if (n < 0 || n > cap) { ok = 0; }
+        if (_cv_intact(0, 32) == 0) { ok = 0; }
+        if (_cv_intact(32 + cap, 64 + cap) == 0) { ok = 0; }
+        if (ok == 1 && cap > 0) {
+            if (load8(buf + n - 1) != 10) { ok = 0; }
+        }
+        if (ok == 0) { bad = bad + 1; }
+        cap = cap + 1;
+    }
+    return bad;
+}
+_ut_make(4, 1);
+assert_eq(_cv_bad(0), 0, "_sk_fmt_line, caps 0-259");
+assert_eq(_cv_bad(1), 0, "_sk_fmt_span ENTER, caps 0-259");
+assert_eq(_cv_bad(2), 0, "_sk_fmt_span EXIT with its duration, caps 0-259");
+assert_eq(_cv_bad(3), 0, "_sk_fmt_line of 4-byte UTF-8: the walk-back stays inside the buffer");
+assert_eq(_cv_bad(4), 0, "_sk_fmt_line at ts i64::MIN, cut inside the number");
+
+# The decoder writes into the caller's dst, at most dst_cap bytes. The forged
+# INFO event above ("[123456789] [INFO] PWND") is 24 bytes as a line.
+fn _cv_decode_bad(): i64 {
+    var bad = 0;
+    var tl: i64 = 0;
+    var dc = 0;
+    while (dc < 40) {
+        _cv_fill(dc + 64);
+        store64(&tl, 0 - 7);
+        var c = sakshi_ring_decode_event(&forged, 16, &cv_area + 32, dc, &tl);
+        var ok = 1;
+        if (c != 16) { ok = 0; }
+        if (tl < 0 || tl > dc) { ok = 0; }
+        if (_cv_intact(0, 32) == 0) { ok = 0; }
+        if (_cv_intact(32 + dc, 64 + dc) == 0) { ok = 0; }
+        if (ok == 0) { bad = bad + 1; }
+        dc = dc + 1;
+    }
+    return bad;
+}
+assert_eq(_cv_decode_bad(), 0, "sakshi_ring_decode_event, dst_cap 0-39");
+
+# The raw readers copy at most max_len bytes, whatever the ring holds.
+sakshi_output_buffer();
+sakshi_info("canary event", 12);
+sakshi_output_atomic_ring();
+sakshi_info("canary event", 12);
+sakshi_set_output(SK_OUT_STDERR);
+_cv_fill(64);
+assert_eq(sakshi_ring_read_raw(&cv_area + 32, 10), 10, "ring read_raw stops at max_len");
+assert_eq(_cv_intact(0, 32) + _cv_intact(42, 64), 2, "and writes those 10 bytes only");
+_cv_fill(64);
+assert_eq(sakshi_aring_read_raw(&cv_area + 32, 10), 10, "atomic ring read_raw stops at max_len");
+assert_eq(_cv_intact(0, 32) + _cv_intact(42, 64), 2, "and writes those 10 bytes only");
+_cv_fill(64);
+assert_eq(sakshi_ring_read_raw(&cv_area + 32, 0), 0, "a max_len of 0 reads nothing");
+sakshi_aring_read_raw(&cv_area + 32, 0);
+assert_eq(_cv_intact(0, 64), 1, "and writes nothing, from either ring");
+sakshi_ring_clear();
+sakshi_aring_clear();
+
+# ================================================================
+# Number formatting (2.6.1)
+# ================================================================
+test_group("number formatting: the extremes, digit boundaries and a cut");
+
+# _sk_buf_write_number formats right to left into a scratch and copies once
+# (2.6.1; _sk_fmt_int formatted, shifted the digits to offset 0, then they were
+# copied a byte at a time). i64::MIN is the value two's-complement negation
+# cannot make positive (2.4.8).
+# 1 when formatting val at pos 0 into cap bytes writes exactly the first
+# min(cap, strlen(want)) bytes of want, returns that count, and touches nothing else.
+fn _nf_ok(val, want, cap): i64 {
+    var n = strlen(want);
+    if (cap < n) { n = cap; }
+    if (n < 0) { n = 0; }
+    _cv_fill(64);
+    if (_sk_buf_write_number(&cv_area + 16, 0, cap, val) != n) { return 0; }
+    if (memeq(&cv_area + 16, want, n) == 0) { return 0; }
+    if (_cv_intact(0, 16) == 0) { return 0; }
+    return _cv_intact(16 + n, 64);
+}
+var nf_min = 0 - 9223372036854775807 - 1;
+assert_eq(_nf_ok(nf_min, "-9223372036854775808", 32), 1, "i64::MIN");
+assert_eq(_nf_ok(9223372036854775807, "9223372036854775807", 32), 1, "i64::MAX");
+assert_eq(_nf_ok(0, "0", 32), 1, "0");
+assert_eq(_nf_ok(0 - 1, "-1", 32), 1, "-1");
+var nf_edges = _nf_ok(9, "9", 32) + _nf_ok(10, "10", 32) + _nf_ok(0 - 10, "-10", 32);
+nf_edges = nf_edges + _nf_ok(99999999, "99999999", 32) + _nf_ok(100000000, "100000000", 32);
+nf_edges = nf_edges + _nf_ok(4294967295, "4294967295", 32) + _nf_ok(4294967296, "4294967296", 32);
+nf_edges = nf_edges + _nf_ok(10000000000000000, "10000000000000000", 32);
+assert_eq(nf_edges, 8, "digit-count boundaries: 9, 10, -10, 1e8 - 1, 1e8, 2^32 - 1, 2^32, 1e16");
+assert_eq(_nf_ok(nf_min, "-9223372036854775808", 3), 1, "a cut: i64::MIN into 3 bytes is -92");
+assert_eq(_nf_ok(123456789, "123456789", 5), 1, "a cut: 123456789 into 5 bytes is 12345");
+assert_eq(_nf_ok(42, "42", 0), 1, "cap 0 writes nothing");
+_cv_fill(64);
+assert_eq(_sk_buf_write_number(&cv_area + 16, 10, 5, 42), 10, "pos past cap is returned as it is");
+assert_eq(_cv_intact(0, 64), 1, "and nothing is written");
+
+# ================================================================
+# Level names (2.6.1)
+# ================================================================
+test_group("_sk_level_str knows the levels sakshi writes, and only those");
+
+# It answers 1 for the nine levels sakshi writes (0-5, 10, 11, 255), and 0 with
+# "?????" for any other. Since 2.6.1 the decoder's level check is that answer,
+# so the two lists cannot drift apart.
+var ls_s: i64 = 0;
+var ls_n: i64 = 0;
+fn _ls_is(level, want): i64 {
+    if (_sk_level_str(level, &ls_s, &ls_n) != 1) { return 0; }
+    if (ls_n != strlen(want)) { return 0; }
+    return memeq(ls_s, want, ls_n);
+}
+fn _ls_unknown(level): i64 {
+    if (_sk_level_str(level, &ls_s, &ls_n) != 0) { return 0; }
+    if (ls_n != 5) { return 0; }
+    return memeq(ls_s, "?????", 5);
+}
+var ls_known = _ls_is(0, "FATAL") + _ls_is(1, "ERROR") + _ls_is(2, "WARN") + _ls_is(3, "INFO");
+ls_known = ls_known + _ls_is(4, "DEBUG") + _ls_is(5, "TRACE");
+ls_known = ls_known + _ls_is(10, "ENTER") + _ls_is(11, "EXIT") + _ls_is(255, "META");
+assert_eq(ls_known, 9, "1 and the name for 0-5, 10, 11 and 255");
+var ls_unk = _ls_unknown(0 - 1) + _ls_unknown(6) + _ls_unknown(9) + _ls_unknown(12);
+ls_unk = ls_unk + _ls_unknown(254) + _ls_unknown(256);
+assert_eq(ls_unk, 6, "0 and ????? for -1, 6, 9, 12, 254 and 256");
+
+# ================================================================
 # Atomic ring buffer (v2.3.0) — MPSC, lock-free reservation writer
 # ================================================================
 test_group("atomic ring write");
@@ -329,14 +635,14 @@ assert_eq(sakshi_aring_event_count(), 3, "3 events (1 meta + 2 log)");
 assert_gt(sakshi_aring_len(), 0, "atomic ring has bytes");
 
 test_group("atomic ring read");
-var araw[4096];
+var araw: u8[4096];
 var an = sakshi_aring_read_raw(&araw, 4096);
 assert_gt(an, 0, "aring read_raw > 0");
 
 test_group("atomic ring decode (shared binary format)");
 # Same 12-byte-header layout as SK_OUT_BUFFER, so sakshi_ring_decode_event
 # decodes the atomic ring's bytes unchanged.
-var atext[256];
+var atext: u8[256];
 var atext_len: i64 = 0;
 var aconsumed = sakshi_ring_decode_event(&araw, an, &atext, 256, &atext_len);
 assert_gt(aconsumed, 0, "aring decode consumed > 0");
@@ -363,7 +669,7 @@ test_group("atomic ring guard does not false-positive on a single producer");
 sakshi_aring_clear();
 var drops_before = _sk_aring_dropped_count();
 sakshi_set_output(SK_OUT_ATOMIC_RING);
-var apayload[200];
+var apayload: u8[200];
 for (var ai = 0; ai < 200; ai = ai + 1) { store8(&apayload + ai, 88); }
 # 60 x (12 + 200) = 12720 bytes — laps the 4096-byte ring three times over.
 for (var aj = 0; aj < 60; aj = aj + 1) { sakshi_info(&apayload, 200); }
@@ -384,11 +690,139 @@ sakshi_set_output(SK_OUT_STDERR);
 # ================================================================
 # File output
 # ================================================================
+#ifdef CYRIUS_TARGET_LINUX
+# A per-process path, "/tmp/sakshi_<tag>.<pid>.log", NUL-terminated, into dst
+# (64 bytes), so two runs of this file never share a file. Linux only: it is
+# where this file can name its pid and unlink what it made.
+fn _pp_path(dst, tag, tlen): i64 {
+    _sk_memcpy(dst, "/tmp/sakshi_", 12);
+    _sk_memcpy(dst + 12, tag, tlen);
+    store8(dst + 12 + tlen, 46);
+    var p = _sk_buf_write_number(dst, 13 + tlen, 56, sys_getpid());
+    _sk_memcpy(dst + p, ".log", 4);
+    store8(dst + p + 4, 0);
+    return dst;
+}
+
+# A file, read back into fb_buf[0, fb_len).
+var fb_buf: u8[8192];
+var fb_len: i64 = 0;
+fn _fb_read(path): i64 {
+    fb_len = 0;
+    var fd = _sk_open(path, 0, 0);
+    if (fd < 0) { return fd; }
+    var n = sys_read(fd, &fb_buf, 8192);
+    while (n > 0) {
+        fb_len = fb_len + n;
+        if (fb_len >= 8192) { break; }
+        n = sys_read(fd, &fb_buf + fb_len, 8192 - fb_len);
+    }
+    sys_close(fd);
+    return fb_len;
+}
+
+# Occurrences of the NUL-terminated needle in the file read back.
+fn _fb_count(needle): i64 {
+    var nlen = strlen(needle);
+    var hits = 0;
+    var i = 0;
+    while (i + nlen <= fb_len) {
+        if (memeq(&fb_buf + i, needle, nlen) == 1) { hits = hits + 1; }
+        i = i + 1;
+    }
+    return hits;
+}
+
+# The number of lines, when every line is "[<digits>] " ... "\n" and no
+# timestamp is earlier than the one before it; a negative code when not.
+fn _fb_lines(): i64 {
+    var i = 0;
+    var lines = 0;
+    var prev = 0;
+    while (i < fb_len) {
+        if (load8(&fb_buf + i) != 91) { return 0 - 1; }
+        i = i + 1;
+        var ts = 0;
+        var digits = 0;
+        while (i < fb_len && load8(&fb_buf + i) >= 48 && load8(&fb_buf + i) <= 57) {
+            ts = ts * 10 + load8(&fb_buf + i) - 48;
+            i = i + 1;
+            digits = digits + 1;
+        }
+        if (digits == 0) { return 0 - 2; }
+        if (ts < prev) { return 0 - 3; }
+        prev = ts;
+        if (memeq(&fb_buf + i, "] [", 3) == 0) { return 0 - 4; }
+        while (i < fb_len && load8(&fb_buf + i) != 10) { i = i + 1; }
+        if (i >= fb_len) { return 0 - 5; }
+        i = i + 1;
+        lines = lines + 1;
+    }
+    return lines;
+}
+
+test_group("file output: the lines on disk");
+
+# Until 2.6.1 this group checked only that the file opened: no test read the
+# file target back. Two opens append to one per-process file, and every line
+# that reaches it is checked.
+var fo_path: u8[64];
+_pp_path(&fo_path, "file", 4);
+sys_unlink(&fo_path);
+var fo_fd = sakshi_output_file(&fo_path);
+assert_gt(fo_fd, 0, "file open");
+assert_eq(_sk_output_target, SK_OUT_FILE, "and the file target selected");
+sakshi_info("file one", 8);
+sakshi_warn("file two", 8);
+sakshi_span_enter("fs", 2);
+sakshi_span_exit();
+sakshi_debug("filtered", 8);
+# A second open closes the first descriptor rather than leaking it (2.5.0).
+var fo_fd2 = sakshi_output_file(&fo_path);
+assert_gt(fo_fd2, 0, "a second open while one is open");
+assert_lt(sys_close(fo_fd), 0, "closed the first descriptor rather than leaking it");
+sakshi_error("file three", 10);
+# Three messages the 256-byte line cuts at three offsets into a 3-byte UTF-8
+# sequence (the prefixes 0, 1 and 2 ASCII bytes). 2.6.0 left a dangling lead
+# byte in two of them, whatever the timestamp's width.
+var fo_p = 0;
+while (fo_p < 3) {
+    _ut_make(3, fo_p);
+    sakshi_info(&ut_msg, ut_len);
+    fo_p = fo_p + 1;
+}
+sakshi_output_file_close();
+assert_eq(_sk_output_target, SK_OUT_STDERR, "closing reverts to stderr");
+assert_eq(_sk_file_fd, 0 - 1, "and forgets the descriptor");
+sakshi_info("not in the file", 15);
+assert_gt(_fb_read(&fo_path), 0, "the file reads back");
+assert_eq(_fb_lines(), 8, "8 well-formed lines, timestamps in order");
+assert_eq(_fb_count("] [INFO] file one\n"), 1, "the INFO line");
+assert_eq(_fb_count("] [WARN] file two\n"), 1, "the WARN line");
+assert_eq(_fb_count("] [ENTER] fs\n"), 1, "the span's ENTER line");
+assert_eq(_fb_count("] [EXIT] fs ("), 1, "its EXIT line, with the duration");
+assert_eq(_fb_count("ns)\n"), 1, "which ends in ns)");
+assert_eq(_fb_count("] [ERROR] file three\n"), 1, "the second open appended rather than truncated");
+assert_eq(_fb_count("filtered"), 0, "the filtered event is absent");
+assert_eq(_fb_count("not in the file"), 0, "and nothing logged after the close");
+# The three cut lines close the file, 256 bytes each.
+var fo_c = 0;
+var fo_cut_ok = 0;
+while (fo_c < 3) {
+    var fo_at = fb_len - 768 + fo_c * 256;
+    if (load8(&fb_buf + fo_at - 1) == 10) { fo_cut_ok = fo_cut_ok + _ut_cut_ok(&fb_buf + fo_at, 256, 256); }
+    fo_c = fo_c + 1;
+}
+assert_eq(fo_cut_ok, 3, "3 cut lines of 256 bytes, valid UTF-8 and ending in ...");
+sys_unlink(&fo_path);
+#endif
+#ifndef CYRIUS_TARGET_LINUX
 test_group("file output");
 var fd = sakshi_output_file("/tmp/sakshi_full_test.log");
 assert_gt(fd, 0, "file open");
 sakshi_info("file test", 9);
 sakshi_output_file_close();
+#endif
 
 # ================================================================
 # Level filtering
@@ -536,6 +970,32 @@ sakshi_set_output(SK_OUT_STDERR);
 # ================================================================
 # Output fd redirect
 # ================================================================
+#ifdef CYRIUS_TARGET_LINUX
+test_group("output fd redirect: the lines on the descriptor");
+
+# Until 2.6.1 the redirect wrote to /dev/null and nothing read it back, and no
+# row passed it a negative descriptor (the 2026-04-15 audit's SA-007).
+var fdo_path: u8[64];
+_pp_path(&fdo_path, "fd", 2);
+sys_unlink(&fdo_path);
+var fdo = _sk_open(&fdo_path, 1089, 0x1A4);    # O_WRONLY | O_CREAT | O_APPEND
+assert_gt(fdo, 0, "open a file");
+assert_eq(sakshi_set_output_fd(fdo), 0, "set_output_fd takes its descriptor");
+assert_eq(_sk_output_target, SK_OUT_STDERR, "and selects the text target");
+sakshi_info("fd line", 7);
+assert_eq(sakshi_set_output_fd(0 - 5), 0 - 1, "a negative descriptor is refused");
+sakshi_info("still fd", 8);
+sakshi_set_output_fd(2);
+sakshi_info("back on stderr", 14);
+sys_close(fdo);
+_fb_read(&fdo_path);
+assert_eq(_fb_lines(), 2, "2 well-formed lines");
+assert_eq(_fb_count("] [INFO] fd line\n"), 1, "the line went to the descriptor");
+assert_eq(_fb_count("] [INFO] still fd\n"), 1, "a refused descriptor leaves the one in force");
+assert_eq(_fb_count("back on stderr"), 0, "and set_output_fd(2) moves off it");
+sys_unlink(&fdo_path);
+#endif
+#ifndef CYRIUS_TARGET_LINUX
 test_group("output fd redirect");
 var devnull = _sk_open("/dev/null", 1, 0);
 assert_gt(devnull, 0, "open /dev/null");
@@ -543,6 +1003,7 @@ sakshi_set_output_fd(devnull);
 sakshi_info("to devnull", 10);
 sakshi_set_output_fd(2);
 syscall(_SK_SYS_CLOSE, devnull);
+#endif
 
 # ================================================================
 # Unusable output target is reported (2.5.0)
@@ -570,17 +1031,164 @@ assert_eq(sakshi_set_output(SK_OUT_BUFFER), 0, "BUFFER -> 0");
 assert_eq(sakshi_set_output(SK_OUT_ATOMIC_RING), 0, "ATOMIC_RING -> 0");
 sakshi_set_output(SK_OUT_STDERR);
 
-#ifdef CYRIUS_TARGET_CX
+#ifdef CYRIUS_TARGET_LINUX
 # ================================================================
-# UDP is refused on cx (2.5.9)
+# UDP output, through a loopback receiver (2.6.1)
 # ================================================================
-test_group("UDP output refuses on cx");
+test_group("UDP output: what a loopback receiver gets");
 
-# cxvm passes socket / sendto to the host without translating their pointers
-# (src/output.cyr), so the target is refused up front and the current one kept.
-assert_eq(sakshi_output_udp(sakshi_ipv4(127, 0, 0, 1), 9), 0 - 1, "cx: sakshi_output_udp returns -1");
-assert_eq(_sk_output_target, SK_OUT_STDERR, "cx: the stderr target is kept");
-assert_eq(_sk_udp_fd, 0 - 1, "cx: no socket was opened");
+# Until 2.6.1 no test ran the send path on any target: the only call to
+# sakshi_output_udp sat behind the cx fence, where it is refused. So nothing
+# checked the socket and sendto numbers (41 / 44, 198 / 206 on aarch64), the
+# sockaddr_in, the packet, or the 256-byte (SA-001) and negative-length
+# (SK-2026-11) clamps. A receiver bound to 127.0.0.1 on a port the kernel picks
+# gets every packet, with a 1 s receive timeout so a lost one fails a row
+# rather than hanging the run.
+var ud_addr: u8[16];
+var ud_alen: u8[8];
+var ud_tv: u8[16];
+var ud_pkt: u8[512];
+var ud_rx = sys_socket(2, 2, 0);                # AF_INET, SOCK_DGRAM
+assert_gt(ud_rx, 0, "a receiver socket");
+store16(&ud_addr, 2);
+store16(&ud_addr + 2, 0);
+store32(&ud_addr + 4, sakshi_ipv4(127, 0, 0, 1));
+store64(&ud_addr + 8, 0);
+assert_eq(sys_bind(ud_rx, &ud_addr, 16), 0, "bound to 127.0.0.1, port 0");
+store64(&ud_alen, 16);
+assert_eq(sys_getsockname(ud_rx, &ud_addr, &ud_alen), 0, "getsockname");
+var ud_pbe = load16(&ud_addr + 2);
+var ud_port = ((ud_pbe & 0xFF) << 8) | ((ud_pbe >> 8) & 0xFF);
+assert_gt(ud_port, 0, "the kernel picked a port");
+store64(&ud_tv, 1);
+store64(&ud_tv + 8, 0);
+sys_setsockopt(ud_rx, 1, 20, &ud_tv, 16);       # SOL_SOCKET, SO_RCVTIMEO: 1 s
+
+# The next packet's size, or a negative errno once the timeout passes.
+fn _ud_recv(): i64 {
+    return sys_recvfrom(ud_rx, &ud_pkt, 512, 0, 0, 0);
+}
+
+# A packet already queued, or a negative errno at once (MSG_DONTWAIT).
+fn _ud_queued(): i64 {
+    return sys_recvfrom(ud_rx, &ud_pkt, 512, 0x40, 0, 0);
+}
+
+var ud_fd = sakshi_output_udp(sakshi_ipv4(127, 0, 0, 1), ud_port);
+assert_gt(ud_fd, 0, "sakshi_output_udp opens its socket");
+assert_eq(_sk_output_target, SK_OUT_UDP, "and selects the UDP target");
+sakshi_info("udp hello", 9);
+assert_eq(_ud_recv(), 21, "an event is one packet: the 12-byte header and 9 message bytes");
+assert_gt(load64(&ud_pkt), 0, "its timestamp");
+assert_eq(load8(&ud_pkt + 8), SK_INFO, "its level");
+assert_eq(load8(&ud_pkt + 9), 0, "category 0");
+assert_eq(load16(&ud_pkt + 10), 9, "msg_len 9");
+assert_eq(memeq(&ud_pkt + 12, "udp hello", 9), 1, "then the message");
+var ud_line: u8[128];
+var ud_ll: i64 = 0;
+assert_eq(sakshi_ring_decode_event(&ud_pkt, 21, &ud_line, 128, &ud_ll), 21, "it decodes as a ring event does");
+assert_eq(memeq(&ud_line + ud_ll - 17, "[INFO] udp hello\n", 17), 1, "to an [INFO] line");
+sakshi_span_enter("sp", 2);
+assert_eq(_ud_recv(), 14, "a span ENTER: the header and its 2-byte name");
+assert_eq(load8(&ud_pkt + 8), SK_SPAN_ENTER, "at level SK_SPAN_ENTER");
+sakshi_span_exit();
+assert_eq(_ud_recv(), 14, "its EXIT is the same size: the duration is not on the wire");
+assert_eq(load8(&ud_pkt + 8), SK_SPAN_EXIT, "at level SK_SPAN_EXIT");
+sakshi_log_kv(SK_WARN, "m", 1, "k", 1, "v", 1);
+assert_eq(_ud_recv(), 17, "a kv event carries the composed text");
+assert_eq(load8(&ud_pkt + 8), SK_WARN, "at its level");
+assert_eq(memeq(&ud_pkt + 12, "m k=v", 5), 1, "m k=v");
+var ud_big: u8[400];
+for (var ub = 0; ub < 400; ub = ub + 1) { store8(&ud_big + ub, 66); }
+sakshi_info(&ud_big, 400);
+assert_eq(_ud_recv(), 268, "a 400-byte message is cut to 256 bytes on the wire");
+assert_eq(load16(&ud_pkt + 10), 256, "and the header says 256");
+sakshi_info(&ud_big, 0 - 5);
+assert_eq(_ud_recv(), 12, "a negative length sends the header alone");
+assert_eq(load16(&ud_pkt + 10), 0, "with msg_len 0");
+sakshi_debug("filtered", 8);
+assert_lt(_ud_queued(), 0, "a filtered event sends nothing");
+# Reopening closes the old socket rather than leaking it, and keeps sending.
+var ud_fd2 = sakshi_output_udp(sakshi_ipv4(127, 0, 0, 1), ud_port);
+assert_gt(ud_fd2, 0, "a second open");
+assert_lt(sys_close(ud_fd), 0, "closed the first socket rather than leaking it");
+sakshi_info("again", 5);
+assert_eq(_ud_recv(), 17, "and the new socket sends");
+sakshi_output_udp_close();
+assert_eq(_sk_output_target, SK_OUT_STDERR, "closing reverts to stderr");
+assert_eq(_sk_udp_fd, 0 - 1, "and forgets the socket");
+sakshi_info("not sent", 8);
+assert_lt(_ud_queued(), 0, "nothing is sent after the close");
+sys_close(ud_rx);
+
+# ================================================================
+# Close-on-exec (2.6.1)
+# ================================================================
+test_group("the file, chrome trace and UDP descriptors are close-on-exec");
+
+# 2.6.1 (CWE-403): sakshi opens them with O_CLOEXEC / SOCK_CLOEXEC, so a child
+# the program execs does not inherit them, and cannot write to, forge or
+# truncate the log or the trace. /proc/self/fdinfo/<fd> gives the kernel's flags
+# in octal; O_CLOEXEC is 02000000 (0x80000) on x86_64 and aarch64 alike.
+var fdi_buf: u8[512];
+fn _fd_flags(fd): i64 {
+    var path[48];
+    _sk_memcpy(&path, "/proc/self/fdinfo/", 18);
+    var p = _sk_buf_write_number(&path, 18, 40, fd);
+    store8(&path + p, 0);
+    var f = _sk_open(&path, 0, 0);
+    if (f < 0) { return 0 - 1; }
+    var n = sys_read(f, &fdi_buf, 511);
+    sys_close(f);
+    var i = 0;
+    while (i + 6 <= n) {
+        if (memeq(&fdi_buf + i, "flags:", 6) == 1) {
+            var j = i + 6;
+            while (j < n && (load8(&fdi_buf + j) == 32 || load8(&fdi_buf + j) == 9)) { j = j + 1; }
+            var v = 0;
+            while (j < n && load8(&fdi_buf + j) >= 48 && load8(&fdi_buf + j) <= 55) {
+                v = v * 8 + load8(&fdi_buf + j) - 48;
+                j = j + 1;
+            }
+            return v;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+var ce_plain = _sk_open("/dev/null", 1, 0);
+assert_gt(_fd_flags(ce_plain), 0, "fdinfo reads a descriptor's flags");
+assert_eq(_fd_flags(ce_plain) & 0x80000, 0, "one opened without O_CLOEXEC shows none: the check can fail");
+sys_close(ce_plain);
+var ce_path: u8[64];
+_pp_path(&ce_path, "cloexec", 7);
+var ce_fd = sakshi_output_file(&ce_path);
+assert_eq(_fd_flags(ce_fd) & 0x80000, 0x80000, "the file target's descriptor");
+sakshi_output_file_close();
+sys_unlink(&ce_path);
+var ce_tr = sakshi_output_chrome_trace("/dev/null");
+assert_eq(_fd_flags(ce_tr) & 0x80000, 0x80000, "the chrome trace's");
+sakshi_output_chrome_trace_close();
+var ce_ud = sakshi_output_udp(sakshi_ipv4(127, 0, 0, 1), 9);
+assert_eq(_fd_flags(ce_ud) & 0x80000, 0x80000, "the UDP socket");
+sakshi_output_udp_close();
+#endif
+
+#ifndef CYRIUS_TARGET_LINUX
+# ================================================================
+# UDP is refused off Linux (2.5.9; every non-Linux target since 2.6.1)
+# ================================================================
+test_group("UDP output is refused off Linux");
+
+# The UDP target is compiled for Linux only (src/output.cyr). PE routes neither
+# socket nor sendto, macOS's pair is unproven on real hardware, AGNOS has no BSD
+# sockets, and cxvm answers sendto with -38 (cyrius 6.7.14) while socket
+# succeeds on a Linux host (6.7.15): the "socket works, sendto does not" trap.
+# So sakshi_output_udp refuses up front and keeps the current target. Run under
+# wine and on cxvm.
+assert_eq(sakshi_output_udp(sakshi_ipv4(127, 0, 0, 1), 9), 0 - 1, "sakshi_output_udp returns -1");
+assert_eq(_sk_output_target, SK_OUT_STDERR, "the stderr target is kept");
+assert_eq(_sk_udp_fd, 0 - 1, "no socket was opened");
 #endif
 
 # ================================================================
@@ -592,10 +1200,22 @@ assert_eq(sakshi_err_code(emax), 0xFFFF, "max code");
 assert_eq(sakshi_err_category(emax), 0xFFFF, "max cat");
 assert_eq(sakshi_err_context(emax), 0xFFFFFFFF, "max ctx");
 
-test_group("error edge: overflow clamp");
+test_group("error edge: out-of-range fields are masked");
+
+# Nothing is range-checked: code and category keep their low 16 bits and the
+# context its low 32, read back unsigned (error.cyr's header). 0x1FFFF reads
+# back as 0xFFFF whether the field is masked or clamped, so these two rows
+# cannot tell which; the rows after them can, and pin the mask.
 var eover = sakshi_err_new(0x1FFFF, 0x1FFFF);
-assert_eq(sakshi_err_code(eover), 0xFFFF, "code clamped");
-assert_eq(sakshi_err_category(eover), 0xFFFF, "cat clamped");
+assert_eq(sakshi_err_code(eover), 0xFFFF, "code masked");
+assert_eq(sakshi_err_category(eover), 0xFFFF, "cat masked");
+assert_eq(sakshi_err_code(sakshi_err_new(0x10005, ERR_CAT_IO)), ERR_TIMEOUT, "code 0x10005 reads back as ERR_TIMEOUT");
+assert_eq(sakshi_err_category(sakshi_err_new(ERR_OK, 0x10005)), ERR_CAT_RUNTIME, "category 0x10005 as ERR_CAT_RUNTIME");
+assert_eq(sakshi_err_new(0x10000, ERR_CAT_NONE), 0, "code 0x10000 with no category packs to 0, which reads as ok");
+var enctx = sakshi_err_with_ctx(ERR_NOT_FOUND, ERR_CAT_SYSCALL, 0 - 2);
+assert_eq(sakshi_err_context(enctx), 0xFFFFFFFE, "a context of -2 reads back as 0xFFFFFFFE");
+assert(enctx < 0, "and makes the packed value negative");
+assert(sakshi_is_err(enctx) == 1, "which sakshi_is_err still calls an error");
 
 # ================================================================
 # Subscriber hook (v2.1.0, roadmap #7)
@@ -635,13 +1255,89 @@ sakshi_set_output_fd(2);
 sakshi_info("post-clear", 10);
 assert_eq(hk_count, 3, "hook not fired after clear");
 
+# 2.6.1: a null hook is reported, as sakshi_set_output(SK_OUT_HOOK) reports the
+# same state. It returned 0 and every event after it was discarded in silence.
+assert_eq(sakshi_set_emit_hook(0), 0 - 3, "set_emit_hook(0) reports that no hook is installed");
+assert_eq(_sk_output_target, SK_OUT_HOOK, "the switch is honoured, as set_output's is");
+assert_eq(sakshi_set_emit_hook(&_sk_test_hook), 0, "a real hook returns 0");
+sakshi_clear_emit_hook();
+
+# ================================================================
+# A hook's own events (2.6.1)
+# ================================================================
+test_group("an event the hook raises is not handed back to it");
+
+# The hook runs inside the logging call. Until 2.6.1 an event it raised itself
+# (an exporter reporting that its transport is down) went back into the hook,
+# which raised it again, until the stack overflowed: SIGSEGV on the first event.
+# Now an event raised while the hook runs is written to the text target as a
+# line. This hook re-raises only while it is less than 4 deep, so a regression
+# is a wrong count here rather than a crash.
+var re_calls: i64 = 0;
+var re_depth: i64 = 0;
+var re_max: i64 = 0;
+var re_mode: i64 = 0;      # what the hook raises: 0 a log line, 1 a span, 2 a kv event
+fn _re_hook(ts, level, category, msg, msg_len, sixth) {
+    re_calls = re_calls + 1;
+    re_depth = re_depth + 1;
+    if (re_depth > re_max) { re_max = re_depth; }
+    if (re_depth < 4) {
+        if (re_mode == 0) { sakshi_warn("hook: exporter down", 19); }
+        if (re_mode == 1) {
+            sakshi_span_enter("hook_span", 9);
+            sakshi_span_exit();
+        }
+        if (re_mode == 2) { sakshi_log_kv(SK_WARN, "hook kv", 7, "k", 1, "v", 1); }
+    }
+    re_depth = re_depth - 1;
+    return 0;
+}
+
+#ifdef CYRIUS_TARGET_LINUX
+# The text lines those events become, captured: the text target's descriptor
+# stays in force under the hook target.
+var re_path: u8[64];
+_pp_path(&re_path, "hook", 4);
+sys_unlink(&re_path);
+var re_fd = _sk_open(&re_path, 1089, 0x1A4);    # O_WRONLY | O_CREAT | O_APPEND
+sakshi_set_output_fd(re_fd);
+#endif
+sakshi_set_emit_hook(&_re_hook);
+sakshi_error("outer", 5);
+assert_eq(re_calls, 1, "a log line the hook raises is not delivered to it");
+sakshi_error("outer again", 11);
+assert_eq(re_calls, 2, "and the next event reaches the hook again");
+re_mode = 1;
+sakshi_info("outer", 5);
+assert_eq(re_calls, 3, "nor is a span the hook opens");
+assert_eq(sakshi_span_depth(), 0, "which closes, and leaves the stack as it was");
+re_mode = 2;
+sakshi_log_kv(SK_INFO, "outer", 5, "k", 1, "v", 1);
+assert_eq(re_calls, 4, "nor a kv event, raised from a kv event's hook call");
+sakshi_span_enter("outer_span", 10);
+sakshi_span_exit();
+assert_eq(re_calls, 6, "a span's ENTER and EXIT reach the hook once each");
+assert_eq(re_max, 1, "the hook never ran inside itself");
+sakshi_clear_emit_hook();
+#ifdef CYRIUS_TARGET_LINUX
+sakshi_set_output_fd(2);
+sys_close(re_fd);
+_fb_read(&re_path);
+assert_eq(_fb_count("] [WARN] hook: exporter down\n"), 2, "the two log lines it raised went to the text target");
+assert_eq(_fb_count("] [ENTER] hook_span\n"), 1, "so did its span's ENTER");
+assert_eq(_fb_count("] [EXIT] hook_span ("), 1, "and EXIT");
+assert_eq(_fb_count("] [WARN] hook kv k=v\n"), 3, "and its three kv events, composed");
+assert_eq(_fb_count("outer"), 0, "while the events the hook took did not");
+sys_unlink(&re_path);
+#endif
+
 # ================================================================
 # Key=value structured emit (sakshi_log_kv) — folded from agnosys
 # ================================================================
 test_group("kv logging");
 var kv_count: i64 = 0;
 var kv_len: i64 = 0;
-var kv_buf[64];
+var kv_buf: u8[64];
 # The sixth argument. For a LOG event it is 0 or a fields-block pointer; the
 # block is the caller's stack and dies when the hook returns, so everything
 # wanted is copied out here rather than kept.
@@ -706,12 +1402,12 @@ sakshi_output_buffer();
 sakshi_ring_clear();
 sakshi_log_kv(SK_INFO, "hi", 2, "k", 1, "v", 1);
 assert_eq(sakshi_ring_event_count(), 1, "one ring event");
-var kvraw[512];
+var kvraw: u8[512];
 var kvn = sakshi_ring_read_raw(&kvraw, 512);
 # 12-byte binary header + a 6-byte payload: the composed line is intact on the
 # wire, which is the thing 2.4.9 must not have changed.
 assert_eq(kvn, 18, "12-byte header + the 6-byte composed payload");
-var kvtext[256];
+var kvtext: u8[256];
 var kvtext_len: i64 = 0;
 sakshi_ring_decode_event(&kvraw, kvn, &kvtext, 256, &kvtext_len);
 # decode_event renders a display line ("[ts] [INFO] hi k=v\n"), so the payload
@@ -730,7 +1426,7 @@ sakshi_ring_clear();
 # ⚠ Truncation is REPORTED, not silent. The scratch is 256 bytes and the
 # composed line is msg + ' ' + key + '=' + value, so a 300-byte message with a
 # 1-byte key and value composes to 304 and loses exactly 304 - 256 = 48 bytes.
-var longmsg[320];
+var longmsg: u8[320];
 var li = 0;
 while (li < 320) { store8(&longmsg + li, 97); li = li + 1; }
 assert_eq(sakshi_log_kv(SK_INFO, &longmsg, 300, "k", 1, "v", 1), 48,
@@ -739,6 +1435,107 @@ assert_eq(sakshi_log_kv(SK_INFO, &longmsg, 252, "k", 1, "v", 1), 0,
   "and reports 0 at exactly 256 composed bytes");
 assert_eq(sakshi_log_kv(SK_INFO, &longmsg, 253, "k", 1, "v", 1), 1,
   "one byte over is one byte reported");
+# 2.6.1: a negative length composes nothing, so it counts as 0. It used to be
+# added in, and hid the loss: -100 with a 300-byte key reported 0, not 47.
+assert_eq(sakshi_log_kv(SK_INFO, "zz", 0 - 100, &longmsg, 300, "v", 1), 47,
+  "a negative msg_len does not hide what the key lost");
+assert_eq(sakshi_log_kv(SK_INFO, &longmsg, 300, "k", 0 - 5, "v", 0 - 7), 46,
+  "nor do a negative key_len and val_len hide what the message lost");
+sakshi_ring_clear();
+
+# ================================================================
+# sakshi_log_kv's level is clamped to 0-5 (2.6.1)
+# ================================================================
+test_group("kv logging: a level outside 0-5 is clamped");
+
+# sakshi_log_kv takes its level at run time, and the binary targets keep its low
+# byte: -1 was stored as sakshi's META record, 10 and 11 as span events, and -2
+# as a byte the decoder refuses, which stopped every decode after it. The level
+# is clamped once it has passed the filter, so which events pass is unchanged
+# and every record carries a log level.
+var kc_raw: u8[512];
+var kc_text: u8[256];
+var kc_tl: i64 = 0;
+var kc_levels: u8[64];
+# Decodes the ring from its start; returns the events decoded and records each
+# one's level byte in kc_levels.
+fn _kc_walk(): i64 {
+    var n = sakshi_ring_read_raw(&kc_raw, 512);
+    var off = 0;
+    var events = 0;
+    while (off < n && events < 64) {
+        var c = sakshi_ring_decode_event(&kc_raw + off, n - off, &kc_text, 256, &kc_tl);
+        if (c == 0) { break; }
+        store8(&kc_levels + events, load8(&kc_raw + off + 8));
+        events = events + 1;
+        off = off + c;
+    }
+    return events;
+}
+sakshi_set_level(SK_INFO);
+sakshi_ring_clear();
+sakshi_info("before", 6);
+sakshi_log_kv(0 - 2, "computed", 8, "k", 1, "v", 1);
+sakshi_error("after", 5);
+assert_eq(sakshi_ring_event_count(), 3, "a level of -2 passes the INFO filter, as before");
+assert_eq(_kc_walk(), 3, "and every event decodes: its record no longer stops the walk");
+assert_eq(load8(&kc_levels + 1), SK_FATAL, "it is stored as FATAL");
+assert_eq(memeq(&kc_text + kc_tl - 14, "[ERROR] after\n", 14), 1, "and the event after it decodes too");
+sakshi_set_level(99);
+sakshi_ring_clear();
+sakshi_log_kv(10, "ten", 3, "k", 1, "v", 1);
+sakshi_log_kv(11, "eleven", 6, "k", 1, "v", 1);
+sakshi_log_kv(0 - 1, "minus one", 9, "k", 1, "v", 1);
+assert_eq(_kc_walk(), 3, "levels 10, 11 and -1 pass a runtime level of 99");
+assert_eq(load8(&kc_levels), SK_TRACE, "10 is stored as TRACE, not as a span ENTER");
+assert_eq(load8(&kc_levels + 1), SK_TRACE, "11 as TRACE, not as a span EXIT");
+assert_eq(load8(&kc_levels + 2), SK_FATAL, "-1 as FATAL, not as sakshi's META record");
+assert_eq(memeq(&kc_text + kc_tl - 22, "[FATAL] minus one k=v\n", 22), 1, "and decodes as [FATAL]");
+# The hook gets the clamped level too, with the fields block as its sixth.
+var kc_hmin: i64 = 99;
+var kc_hmax: i64 = 0 - 99;
+var kc_hfields: i64 = 0;
+fn _kc_hook(ts, level, category, msg, msg_len, sixth) {
+    if (level < kc_hmin) { kc_hmin = level; }
+    if (level > kc_hmax) { kc_hmax = level; }
+    if (sixth != 0) { kc_hfields = kc_hfields + load64(sixth); }
+    return 0;
+}
+sakshi_set_emit_hook(&_kc_hook);
+sakshi_log_kv(10, "ten", 3, "k", 1, "v", 1);
+sakshi_log_kv(0 - 1, "minus one", 9, "k", 1, "v", 1);
+sakshi_log_kv(42, "forty-two", 9, "k", 1, "v", 1);
+sakshi_clear_emit_hook();
+assert_eq(kc_hmin, SK_FATAL, "the hook sees no level below FATAL");
+assert_eq(kc_hmax, SK_TRACE, "and none above TRACE");
+assert_eq(kc_hfields, 3, "each with its one-field block");
+# Which events pass is unchanged: a level past TRACE is still filtered at TRACE.
+sakshi_set_level(SK_TRACE);
+sakshi_output_buffer();
+sakshi_ring_clear();
+sakshi_log_kv(6, "six", 3, "k", 1, "v", 1);
+assert_eq(sakshi_ring_event_count(), 0, "level 6 at a runtime TRACE is still filtered out");
+sakshi_set_level(SK_INFO);
+sakshi_ring_clear();
+
+# _sk_log, which sakshi's level fns no longer call but downstream code does,
+# clamps the same way (2.6.1).
+test_group("_sk_log: a level outside 0-5 is clamped");
+sakshi_set_level(99);
+sakshi_ring_clear();
+_sk_log(10, "ten", 3);
+_sk_log(0 - 1, "minus one", 9);
+assert_eq(_kc_walk(), 2, "levels 10 and -1 pass a runtime level of 99, and both decode");
+assert_eq(load8(&kc_levels), SK_TRACE, "10 is stored as TRACE, not as a span ENTER");
+assert_eq(load8(&kc_levels + 1), SK_FATAL, "-1 as FATAL, not as sakshi's META record");
+sakshi_set_level(SK_INFO);
+sakshi_ring_clear();
+
+# A negative max_len reads nothing and says 0 (2.6.1; it returned max_len).
+test_group("raw ring reads: a negative max_len reads nothing");
+sakshi_info("one", 3);
+assert_eq(sakshi_ring_read_raw(&kc_raw, 0 - 3), 0, "sakshi_ring_read_raw(dst, -3) is 0");
+assert_eq(sakshi_aring_read_raw(&kc_raw, 0 - 3), 0, "sakshi_aring_read_raw(dst, -3) is 0");
 sakshi_ring_clear();
 
 sakshi_set_output_fd(2);
@@ -749,133 +1546,190 @@ sakshi_set_output_fd(2);
 var anc_tol = 1000000;
 
 # The next three groups test the cycle counter (rdtsc / cntvct_el0) and its
-# calibration. cx has neither (src/clock.cyr _sk_clock_init), so they are not
-# built for cx; its own clock group follows them (2.5.9).
+# calibration, on a host with a counter sakshi trusts. cx has none
+# (src/clock.cyr _sk_clock_init), so they are not built for cx; its own clock
+# group follows them (2.5.9). An x86 host without an invariant TSC (QEMU TCG
+# CPU models, KVM guests without +invtsc) reads the reference clock instead, a
+# host 2.6.0 made supported, and a reference-clock group runs in their place
+# (2.6.1; until then 10 rows failed under `qemu-x86_64 -cpu qemu64`). Which one
+# runs is decided from the CPUID bit, as clock_init.tcyr decides it, never from
+# sakshi_clock_init's answer: a calibration that stopped installing must still
+# fail these groups, not skip them.
+var cl_counter = 1;
+#ifdef CYRIUS_ARCH_X86
+if (_sk_cpuid_invariant_tsc() == 0) { cl_counter = 0; }
+#endif
+#ifdef CYRIUS_TARGET_AGNOS
+cl_counter = 0;
+#endif
 #ifndef CYRIUS_TARGET_CX
-# ================================================================
-# Cycle-counter clock (v2.2.0)
-# ================================================================
-test_group("clock: cycle counter");
+if (cl_counter == 1) {
+    # ================================================================
+    # Cycle-counter clock (v2.2.0)
+    # ================================================================
+    test_group("clock: cycle counter");
 
-# _sk_clock_init runs lazily on first _sk_now_ns; the trace/span calls above
-# have already triggered it. Both freq + scale must be populated.
-assert_gt(_sk_tsc_freq_hz, 500000000, "freq > 500 MHz");
-assert_lt(_sk_tsc_freq_hz, 10000000000, "freq < 10 GHz");
-assert_gt(_sk_tsc_scale, 0, "Q32 scale set");
-assert_eq(sakshi_clock_init(), SK_CLOCK_COUNTER, "sakshi_clock_init names the counter");
+    # _sk_clock_init runs lazily on first _sk_now_ns; the trace/span calls above
+    # have already triggered it. Both freq + scale must be populated.
+    assert_gt(_sk_tsc_freq_hz, 500000000, "freq > 500 MHz");
+    assert_lt(_sk_tsc_freq_hz, 10000000000, "freq < 10 GHz");
+    assert_gt(_sk_tsc_scale, 0, "Q32 scale set");
+    assert_eq(sakshi_clock_init(), SK_CLOCK_COUNTER, "sakshi_clock_init names the counter");
 
-# Tick reads must be monotonic across a tight loop.
-var prev_ticks = _sk_now_ticks();
-var mono_ok = 1;
-for (var i = 0; i < 1000; i = i + 1) {
-    var cur_ticks = _sk_now_ticks();
-    if (cur_ticks < prev_ticks) { mono_ok = 0; }
-    prev_ticks = cur_ticks;
+    # Tick reads must be monotonic across a tight loop.
+    var prev_ticks = _sk_now_ticks();
+    var mono_ok = 1;
+    for (var i = 0; i < 1000; i = i + 1) {
+        var cur_ticks = _sk_now_ticks();
+        if (cur_ticks < prev_ticks) { mono_ok = 0; }
+        prev_ticks = cur_ticks;
+    }
+    assert_eq(mono_ok, 1, "ticks monotonic over 1000 reads");
+
+    # The ticks→ns scale agrees with the kernel: across a 10 ms nanosleep the counter
+    # measures more than 8 ms, and within 2% (plus 200 us) of what the reference
+    # clock measures over the same window. The reference reads bracket the counter
+    # reads, so a loaded host that oversleeps moves both deltas together. Until
+    # 2.6.1 the counter's delta was held to a fixed 8-12 ms, which a host at load 26
+    # on 16 cores overslept in 2 runs of 5. A wrong scale disagrees on every try; a
+    # try spoiled by preemption between a counter read and its reference read is
+    # tried again, up to 5 times.
+    # The nanosleep number is a literal 35: it must fold at compile time, as a
+    # literal or a const does (a `var` defeats the macOS/Windows reroute, cyrius
+    # issue 2026-06-16), and src/syscalls.cyr's const _SK_SYS_NANOSLEEP exists on
+    # x86 only, while 35 is renumbered on aarch64 too. nap is the 16-byte
+    # {tv_sec, tv_nsec} timespec: `u8[16]` is 16 bytes, where a bare top-level
+    # `var nap[16]` was 16 8-byte slots.
+    var nap: u8[16];
+    store64(&nap, 0);
+    store64(&nap + 8, 10000000);
+    var ns_delta = 0;
+    var ref_delta = 0;
+    var nap_agree = 0;
+    var nap_try = 0;
+    while (nap_try < 5 && nap_agree == 0) {
+        var nap_r0 = _sk_clock_now_ns_raw();
+        var ns0 = _sk_ticks_to_ns(_sk_now_ticks());
+        syscall(35, &nap, 0);
+        var ns1 = _sk_ticks_to_ns(_sk_now_ticks());
+        var nap_r1 = _sk_clock_now_ns_raw();
+        ns_delta = ns1 - ns0;
+        ref_delta = nap_r1 - nap_r0;
+        var nap_gap = ref_delta - ns_delta;
+        if (nap_gap < 0) { nap_gap = 0 - nap_gap; }
+        if (ns_delta > 8000000 && nap_gap <= ref_delta / 50 + 200000) { nap_agree = 1; }
+        nap_try = nap_try + 1;
+    }
+    assert_gt(ns_delta, 8000000, "ns_delta > 8 ms");
+    assert_eq(nap_agree, 1, "ns_delta agrees with the reference clock over the same window, within 2%");
+
+    # Init is idempotent — second call must not change cached state.
+    var f = _sk_tsc_freq_hz;
+    var s = _sk_tsc_scale;
+    _sk_clock_init();
+    assert_eq(_sk_tsc_freq_hz, f, "init idempotent: freq unchanged");
+    assert_eq(_sk_tsc_scale, s, "init idempotent: scale unchanged");
+
+    # v2.2.1: explicit recalibration. Must run a fresh measurement (no early
+    # return) and produce a freq within 1% of the original — same host, same
+    # TSC, expected to be near-identical.
+    var rf = sakshi_clock_recalibrate();
+    assert_gt(rf, 500000000, "recalibrate freq > 500 MHz");
+    assert_lt(rf, 10000000000, "recalibrate freq < 10 GHz");
+    var diff = rf - f;
+    if (diff < 0) { diff = 0 - diff; }
+    assert_lt(diff, f / 100, "recalibrate within 1% of original freq");
+    assert_gt(_sk_tsc_scale, 0, "scale still set after recalibrate");
+
+    # ================================================================
+    # Clock: anchored to the reference clock (2.5.4)
+    # ================================================================
+    test_group("clock: anchored to the reference clock");
+
+    # The property that makes two PROCESSES' timestamps comparable: each one tracks
+    # the shared reference clock, not its own counter-origin extrapolation. Checked
+    # in-process as "the reference reading lands between two anchored timestamps
+    # taken around it". Before 2.5.4 the conversion counted from the counter's
+    # origin with a per-process scale, and on the host this was written on it sat
+    # 29-67 SECONDS off the reference (~76,000 s under wine), different in every
+    # run. The tolerance only has to absorb the anchor bracket (~1 us) plus
+    # scale error times the time since calibration (~50 ppm of well under a second
+    # here), so 1 ms is loose by three orders of magnitude and still fails the old
+    # conversion by four. (anc_tol is declared above the cx fence.)
+    var an0 = _sk_now_ns();
+    var anref = _sk_clock_now_ns_raw();
+    var an1 = _sk_now_ns();
+    assert_gte(anref, an0 - anc_tol, "reference not ahead of the anchored clock");
+    assert_lte(anref, an1 + anc_tol, "reference not behind the anchored clock");
+
+    # A counter reading from BEFORE calibration (the one this file took first)
+    # converts to the reference time it was taken at: the conversion reaches back
+    # across the anchor, so the only error is the scale's ~20 ppm over the fraction
+    # of a second in between. The obvious unfolded form, ns0 + (t - tsc0) * scale,
+    # gets exactly this reading wrong with the unsigned multiply sakshi uses — the
+    # delta is negative and wraps to ~2^64 ticks, centuries away.
+    var pre_cal_ns = _sk_ticks_to_ns(pre_cal_ticks);
+    assert_gte(pre_cal_ref, pre_cal_ns - anc_tol, "pre-calibration reading lands on its reference time (low)");
+    assert_lte(pre_cal_ref0, pre_cal_ns + anc_tol, "pre-calibration reading lands on its reference time (high)");
+
+    # ================================================================
+    # Clock: recalibration re-anchors without stepping back (2.5.4)
+    # ================================================================
+    test_group("clock: recalibrate re-anchors, never back");
+
+    # Drift is simulated by shifting the folded anchor, _sk_tsc_offset: the
+    # conversion then reads a full second off the reference, exactly as if its
+    # scale had drifted that far.
+    #
+    # Behind: recalibration must drop the offset — the forward step is what makes a
+    # long-running process's timestamps comparable with other processes' again.
+    _sk_tsc_offset = _sk_tsc_offset - 1000000000;
+    var rb0 = _sk_now_ns();
+    sakshi_clock_recalibrate();
+    var rbref0 = _sk_clock_now_ns_raw();
+    var rb1 = _sk_now_ns();
+    var rbref = _sk_clock_now_ns_raw();
+    assert_gt(rb1, rb0 + 900000000, "a clock behind the reference steps forward onto it");
+    assert_lte(rbref0, rb1 + anc_tol, "and lands on the reference, not short of it");
+    assert_gte(rbref, rb1 - anc_tol, "and not past it");
+
+    # Ahead: snapping back onto the reference would repeat a second of time — a later
+    # event stamped earlier than one already emitted, and a straddling span negative.
+    # The lead is held instead.
+    _sk_tsc_offset = _sk_tsc_offset + 1000000000;
+    var ra0 = _sk_now_ns();
+    sakshi_clock_recalibrate();
+    var ra1 = _sk_now_ns();
+    assert_gte(ra1, ra0, "a clock ahead of the reference is never stepped back");
+    assert_gt(ra1, _sk_clock_now_ns_raw() + 900000000, "it holds its lead instead");
+
+    # Drop the simulated lead so later groups see a clock on the reference again.
+    _sk_tsc_offset = _sk_tsc_offset - 1000000000;
+    var rr0 = _sk_now_ns();
+    var rr = _sk_clock_now_ns_raw();
+    var rr1 = _sk_now_ns();
+    assert_gte(rr, rr0 - anc_tol, "clock back on the reference for later groups (low)");
+    assert_lte(rr, rr1 + anc_tol, "clock back on the reference for later groups (high)");
 }
-assert_eq(mono_ok, 1, "ticks monotonic over 1000 reads");
+if (cl_counter == 0) {
+    # ================================================================
+    # Clock: no counter to trust, the reference clock (2.6.1)
+    # ================================================================
+    test_group("clock: no invariant TSC, the reference clock");
 
-# ticks→ns scale agrees with the kernel: nanosleep(10 ms) → ns delta in [8, 12] ms.
-# nanosleep number is a literal 35: it must fold at compile time, as a literal or
-# a const does (a `var` defeats the macOS/Windows reroute — cyrius issue
-# 2026-06-16), and src/syscalls.cyr's const _SK_SYS_NANOSLEEP exists on x86 only,
-# while 35 is renumbered on aarch64 too; nap is [16] (a {tv_sec,tv_nsec} timespec is 16 bytes,
-# and var[N] is byte-sized in cyrius — [2] reserved only 8 B and ran the +8 store OOB).
-var ns0 = _sk_ticks_to_ns(_sk_now_ticks());
-var nap[16];
-store64(&nap, 0);
-store64(&nap + 8, 10000000);
-syscall(35, &nap, 0);
-var ns1 = _sk_ticks_to_ns(_sk_now_ticks());
-var ns_delta = ns1 - ns0;
-assert_gt(ns_delta, 8000000, "ns_delta > 8 ms");
-assert_lt(ns_delta, 12000000, "ns_delta < 12 ms");
-
-# Init is idempotent — second call must not change cached state.
-var f = _sk_tsc_freq_hz;
-var s = _sk_tsc_scale;
-_sk_clock_init();
-assert_eq(_sk_tsc_freq_hz, f, "init idempotent: freq unchanged");
-assert_eq(_sk_tsc_scale, s, "init idempotent: scale unchanged");
-
-# v2.2.1: explicit recalibration. Must run a fresh measurement (no early
-# return) and produce a freq within 1% of the original — same host, same
-# TSC, expected to be near-identical.
-var rf = sakshi_clock_recalibrate();
-assert_gt(rf, 500000000, "recalibrate freq > 500 MHz");
-assert_lt(rf, 10000000000, "recalibrate freq < 10 GHz");
-var diff = rf - f;
-if (diff < 0) { diff = 0 - diff; }
-assert_lt(diff, f / 100, "recalibrate within 1% of original freq");
-assert_gt(_sk_tsc_scale, 0, "scale still set after recalibrate");
-
-# ================================================================
-# Clock: anchored to the reference clock (2.5.4)
-# ================================================================
-test_group("clock: anchored to the reference clock");
-
-# The property that makes two PROCESSES' timestamps comparable: each one tracks
-# the shared reference clock, not its own counter-origin extrapolation. Checked
-# in-process as "the reference reading lands between two anchored timestamps
-# taken around it". Before 2.5.4 the conversion counted from the counter's
-# origin with a per-process scale, and on the host this was written on it sat
-# 29-67 SECONDS off the reference (~76,000 s under wine), different in every
-# run. The tolerance only has to absorb the anchor bracket (~1 us) plus
-# scale error times the time since calibration (~50 ppm of well under a second
-# here), so 1 ms is loose by three orders of magnitude and still fails the old
-# conversion by four. (anc_tol is declared above the cx fence.)
-var an0 = _sk_now_ns();
-var anref = _sk_clock_now_ns_raw();
-var an1 = _sk_now_ns();
-assert_gte(anref, an0 - anc_tol, "reference not ahead of the anchored clock");
-assert_lte(anref, an1 + anc_tol, "reference not behind the anchored clock");
-
-# A counter reading from BEFORE calibration (the one this file took first)
-# converts to the reference time it was taken at: the conversion reaches back
-# across the anchor, so the only error is the scale's ~20 ppm over the fraction
-# of a second in between. The obvious unfolded form, ns0 + (t - tsc0) * scale,
-# gets exactly this reading wrong with the unsigned multiply sakshi uses — the
-# delta is negative and wraps to ~2^64 ticks, centuries away.
-var pre_cal_ns = _sk_ticks_to_ns(pre_cal_ticks);
-assert_gte(pre_cal_ref, pre_cal_ns - anc_tol, "pre-calibration reading lands on its reference time (low)");
-assert_lte(pre_cal_ref, pre_cal_ns + anc_tol, "pre-calibration reading lands on its reference time (high)");
-
-# ================================================================
-# Clock: recalibration re-anchors without stepping back (2.5.4)
-# ================================================================
-test_group("clock: recalibrate re-anchors, never back");
-
-# Drift is simulated by shifting the folded anchor, _sk_tsc_offset: the
-# conversion then reads a full second off the reference, exactly as if its
-# scale had drifted that far.
-#
-# Behind: recalibration must drop the offset — the forward step is what makes a
-# long-running process's timestamps comparable with other processes' again.
-_sk_tsc_offset = _sk_tsc_offset - 1000000000;
-var rb0 = _sk_now_ns();
-sakshi_clock_recalibrate();
-var rb1 = _sk_now_ns();
-var rbref = _sk_clock_now_ns_raw();
-assert_gt(rb1, rb0 + 900000000, "a clock behind the reference steps forward onto it");
-assert_lte(rbref, rb1 + anc_tol, "and lands on the reference, not short of it");
-assert_gte(rbref, rb1 - anc_tol, "and not past it");
-
-# Ahead: snapping back onto the reference would repeat a second of time — a later
-# event stamped earlier than one already emitted, and a straddling span negative.
-# The lead is held instead.
-_sk_tsc_offset = _sk_tsc_offset + 1000000000;
-var ra0 = _sk_now_ns();
-sakshi_clock_recalibrate();
-var ra1 = _sk_now_ns();
-assert_gte(ra1, ra0, "a clock ahead of the reference is never stepped back");
-assert_gt(ra1, _sk_clock_now_ns_raw() + 900000000, "it holds its lead instead");
-
-# Drop the simulated lead so later groups see a clock on the reference again.
-_sk_tsc_offset = _sk_tsc_offset - 1000000000;
-var rr0 = _sk_now_ns();
-var rr = _sk_clock_now_ns_raw();
-var rr1 = _sk_now_ns();
-assert_gte(rr, rr0 - anc_tol, "clock back on the reference for later groups (low)");
-assert_lte(rr, rr1 + anc_tol, "clock back on the reference for later groups (high)");
+    # Nothing is calibrated: the setup ran and installed nothing, recalibrate
+    # measures nothing and says so, and every timestamp is the reference clock.
+    assert_eq(sakshi_clock_init(), SK_CLOCK_REFERENCE, "sakshi_clock_init names the reference clock");
+    assert_eq(_sk_tsc_scale, 0, "no scale is installed");
+    assert_eq(sakshi_clock_recalibrate(), 0, "recalibrate measures nothing and returns 0");
+    assert_eq(_sk_tsc_scale, 0, "and installs nothing");
+    var nt0 = _sk_now_ns();
+    var ntref = _sk_clock_now_ns_raw();
+    var nt1 = _sk_now_ns();
+    assert_gt(nt0, 0, "timestamps are non-zero");
+    assert_lte(nt0, ntref, "a timestamp is not ahead of the reference");
+    assert_lte(ntref, nt1, "nor behind it");
+}
 #endif
 
 #ifdef CYRIUS_TARGET_CX
@@ -906,11 +1760,12 @@ assert_lte(cxref, cx1, "cx: nor behind it");
 # ================================================================
 test_group("clock: calibration-failure fallback");
 
-# Reproduces, portably, the state a coarse reference clock leaves behind.
-# On Windows PE _sk_clock_now_ns_raw is GetTickCount64 (~15.6 ms tick), so both
-# ends of the 10 ms calibration window land in one tick, dn == 0, and no scale
-# is ever computed. _sk_ticks_to_ns then multiplies by a zero scale and EVERY
-# timestamp is 0 — observed on 5 of 5 cold PE runs before this fix.
+# Reproduces, portably, the state a coarse reference clock leaves behind. Until
+# 2.5.4 PE's reference clock was GetTickCount64 (~15.6 ms tick; it still is when
+# QueryPerformanceFrequency fails), so both ends of the 10 ms calibration window
+# landed in one tick, dn == 0, and no scale was ever computed. _sk_ticks_to_ns
+# then multiplied by a zero scale and EVERY timestamp was 0 — observed on 5 of 5
+# cold PE runs before the 2.5.0 fix.
 #
 # Force that state here: init has run and failed to produce a scale.
 var saved_scale = _sk_tsc_scale;
@@ -939,10 +1794,14 @@ assert_gt(_sk_now_ns(), 0, "calibrated path restored");
 # anchored to it, so the two share one timeline. Before, switching between them
 # jumped by the counter-origin offset — tens of seconds on the host this was
 # measured on — which is what a process whose calibration failed looked like next
-# to one whose calibration worked.
+# to one whose calibration worked. The calibrated reading is checked between two
+# of the fallback's: fb1 above, and one after it, which is the reference clock
+# read directly, as the fallback reads it. (Until 2.6.1 the upper bound was fb1
+# too, so a host loaded enough to stall the test for 1 ms in between failed it.)
 var fb2 = _sk_now_ns();
+var fb3 = _sk_clock_now_ns_raw();
 assert_gte(fb2, fb1 - anc_tol, "fallback and calibrated clocks share a timeline (low)");
-assert_lte(fb2, fb1 + anc_tol, "fallback and calibrated clocks share a timeline (high)");
+assert_lte(fb2, fb3 + anc_tol, "fallback and calibrated clocks share a timeline (high)");
 
 # ================================================================
 # Clock: a stalled calibration window (2.5.5)
@@ -963,6 +1822,14 @@ assert_eq(_sk_clock_freq_hz(11179000000, 3500000000), 0, "a 3.5 s window is refu
 # The bound is 1 s (_SK_WINDOW_MAX_NS), inclusive.
 assert_eq(_sk_clock_freq_hz(3194000004, 1000000001), 0, "1 ns over 1 s is refused");
 assert_eq(_sk_clock_freq_hz(3194000000, 1000000000), 3194000000, "exactly 1 s is used");
+
+# 2.6.1: and a window shorter than 5 ms (_SK_WINDOW_MIN_NS), what a sleep that a
+# signal cut short leaves (a sleep is never restarted after a handler).
+# Calibrated over microseconds, the frequency was off by 0.2-20% for the life
+# of the process.
+assert_eq(_sk_clock_freq_hz(95820, 30000), 0, "a 30 us window is refused, not read as 3194 MHz");
+assert_eq(_sk_clock_freq_hz(15969999, 4999999), 0, "1 ns under 5 ms is refused");
+assert_eq(_sk_clock_freq_hz(15970000, 5000000), 3194000000, "exactly 5 ms is used");
 
 # Inside the bound the split is exact for any counter whose rate fits in an i64.
 # The unsplit product wrapped here for any counter over 9.22 GHz.

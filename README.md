@@ -17,14 +17,18 @@ In Advaita Vedanta, the *sakshi* is pure observer-consciousness — always prese
 - **Zero allocation on the hot path** — fixed buffers, packed integers, no heap in the error/trace fast path
 - **Cyrius-native** — first crate designed for Cyrius, not ported from Rust. No serde, no thiserror, no tracing crate abstractions
 - **Foundational** — every AGNOS Cyrius project includes sakshi. It is the first dependency.
-- **Tiny** — target compiled size: 2-3KB. The witness should be invisible.
+- **Tiny** — the witness should be invisible. Measured on x86_64 with `CYRIUS_DCE=1`
+  (cyrius 6.7.18, 2.6.1): a program that includes sakshi and logs one line carries about
+  12.2 KB of sakshi code and 9 KB of static data (mostly the two 4 KiB rings, which DCE
+  keeps, as it keeps every global); including sakshi without calling it costs 1.8 KB of
+  code. The 2-3 KB the project started with remains the aspiration.
 
 ## Architecture
 
 ```
 sakshi/
   src/
-    lib.cyr         — public API, includes all modules (internal consumers start here)
+    lib.cyr         — public API, includes all modules (sakshi's own tests and programs)
     syscalls.cyr    — arch-dispatched syscall numbers (x86_64 / aarch64 / AGNOS / cx)
     clock.cyr       — cycle-counter timestamps (rdtsc / cntvct_el0), calibrated and
                       anchored to the platform monotonic clock (cx, and x86 with no
@@ -41,17 +45,18 @@ sakshi/
 
 ## Usage
 
-Sibling checkout (Cyrius stdlib, AGNOS crates):
+Every consumer includes the bundle:
 
 ```cyrius
-include "sakshi/src/lib.cyr"
+include "lib/sakshi.cyr"
 ```
 
-External consumers pulling via `[deps.sakshi]`:
-
-```cyrius
-include "lib/sakshi.cyr"   # resolved from the bundle at dist/sakshi.cyr
-```
+The cyrius stdlib folds it in as `lib/sakshi.cyr`, and a crate that pulls sakshi via
+`[deps.sakshi]` (`modules = ["dist/sakshi.cyr"]`) gets it vendored to the same path. To
+build against an unreleased sakshi checkout, point `[deps.sakshi]` at it with
+`path = "../sakshi"` (keep `git` and `tag` for CI, then `cyrius deps --local`), and run
+`cyrius distlib` in sakshi after editing `src/`. `include "src/lib.cyr"` is for sakshi's
+own tests and programs: its module paths resolve only from this repo's root.
 
 A raw include of the bundle also works on its own — `include "dist/sakshi.cyr"`
 compiles with nothing included before it, because the bundle opens with a
@@ -98,9 +103,7 @@ sakshi_output_chrome_trace_close();
 
 `dist/sakshi.cyr` is the single-file equivalent of `src/lib.cyr`: the modules
 listed under `[lib] modules` in `cyrius.cyml`, concatenated in `src/lib.cyr`'s
-include order. Internal consumers (Cyrius stdlib, sibling AGNOS crates) should
-prefer `include "src/lib.cyr"` against a sibling checkout; the bundle exists for
-crates that pull sakshi via `[deps.sakshi] modules = [...]`, and it is what cyrius
+include order. It is what every consumer includes (see Usage), and what cyrius
 folds as `lib/sakshi.cyr`.
 
 Regenerate it with `cyrius distlib`, and check it with `cyrius distlib --check`
@@ -111,12 +114,45 @@ compile-verify proves on every target, and the leaves its requires block include
 Constraints the bundle carries (the same as `src/lib.cyr`):
 
 - Single-threaded only, EXCEPT the `SK_OUT_ATOMIC_RING` target, which is
-  multi-producer safe. (A chrome trace takes log events from any thread on its
-  own track; its spans are single-threaded like every span.)
-- Text lines are at most 256 bytes; a longer one is cut and ends in `...`.
+  multi-producer safe. A chrome trace also takes log events from any thread, on
+  its own track, and may be closed or reopened while they log. A trace whose
+  writers are still in flight when close's bounded wait ends is parked (left
+  open, without its `]`) and finished by the next close or open; until then a
+  new trace cannot start (`-16`). Its spans are single-threaded like every
+  span. The clock's lazy setup is safe when threads' first events coincide, but
+  call `sakshi_clock_init()` before starting threads.
+- Text lines are at most 256 bytes; a longer one is cut and ends in `...` and a
+  newline, never inside a UTF-8 sequence.
+- The text targets write message bytes as they are, control bytes included. A
+  newline or NUL in a logged string starts a new line, and under journald a new
+  record whose `<N>` prefix sets its priority (CWE-117). Strip or escape control
+  bytes (at least NUL, CR, LF) before logging untrusted text. Escaping them in
+  sakshi is planned for 2.7.0.
+- A span's name is borrowed, not copied: it must stay valid and unchanged until
+  the matching exit, which reads it again.
+- A subscriber hook runs inside the logging call. In a single-threaded program,
+  events it raises itself are written to stderr, not handed back to it. Once
+  the program has started a thread, every event goes to the hook as before
+  2.6.1, so a hook that logs must guard itself.
 - UDP output is unencrypted and unauthenticated.
 - Monotonic timestamps overflow i64 after ~292 years of uptime.
 - Zero heap allocation.
+
+## Compile-time levels
+
+Two knobs compile log levels out entirely (the level's fn becomes `return 0;`):
+
+- `#define SAKSHI_LEVEL <0..5>` before the sakshi include keeps that level and
+  the more severe ones: FATAL=0, ERROR=1, WARN=2, INFO=3, DEBUG=4, TRACE=5. The
+  value must be a decimal literal. `#if` reads anything else as 0, silently: an
+  enum name (`#define SAKSHI_LEVEL SK_DEBUG`), a bare `-D SAKSHI_LEVEL` or
+  `[build] defines = ["SAKSHI_LEVEL"]` all leave only FATAL. `-D SAKSHI_LEVEL=3`
+  defines a different name and is ignored.
+- `-D SAKSHI_DISABLE_<LEVEL>` (FATAL, ERROR, WARN, INFO, DEBUG, TRACE) drops one
+  level whatever the threshold.
+
+Both gate the six level fns and the level-gated spans, not `sakshi_log_kv`,
+whose level is a run-time argument.
 
 ## Error Format
 
@@ -126,8 +162,15 @@ Packed i64: `[63:32 context] [31:16 category] [15:0 error code]`
 - `sakshi_err_with_ctx(code, cat, ctx)` — caller-defined 32-bit context (source hash, span ID)
 - `sakshi_err_at_span(code, cat)` — context = current span depth
 
+Nothing is range-checked: code and category keep their low 16 bits and the context
+its low 32, read back unsigned. So a code of 0x10000 or more wraps (0x10000 with
+`ERR_CAT_NONE` packs to 0, which `sakshi_is_ok` calls success): map a foreign code
+into 0..0xFFFF before packing it. A context of 0x80000000 or more makes the packed
+value negative; test it with `sakshi_is_err` / `sakshi_is_ok`, never a sign compare.
+
 | Category | Value | Domain |
 |----------|-------|--------|
+| ERR_CAT_NONE | 0x0000 | No category |
 | ERR_CAT_SYSCALL | 0x0001 | Kernel syscall failures |
 | ERR_CAT_IO | 0x0002 | File/network I/O |
 | ERR_CAT_PARSE | 0x0003 | Config/data parsing |

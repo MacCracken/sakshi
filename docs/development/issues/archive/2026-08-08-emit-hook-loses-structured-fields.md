@@ -9,9 +9,9 @@ the generated `dist/sakshi.cyr` with this filing's own agnosai example
 (`hoosh_url` arrives as its own field). Measured: the hook path went **36 ns →
 25 ns (−31%)**, the composing path 74 → 75 ns. See CHANGELOG [2.4.9].
 
-**Not fixed, deferred to 2.5.0:** the one-pair-per-call limit and the fixed
-256-byte scratch. Both need new public API (`sakshi_log_fields` + accessors),
-which makes it a minor — tracked in `roadmap.md` under *Multi-field logging*.
+**Not fixed, deferred to 2.5.0** (now planned for 2.7.0; see `roadmap.md`): the
+one-pair-per-call limit and the fixed 256-byte scratch. Both need new public API
+(`sakshi_log_fields` + accessors), which makes it a minor — tracked in `roadmap.md`.
 Suggested direction **A** was taken in substance, via a fields *pointer* rather
 than a wider arity: `fncall` tops out at 8 arguments and a key/value pair needs
 four slots, so the block also buys N fields for free.
