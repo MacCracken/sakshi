@@ -60,13 +60,16 @@ fn sakshi_output_file(path): i64 {
     return fd;
 }
 
-# Close the file output target, revert to stderr
+# Close the file output target. If it is the active target, output reverts to
+# stderr; otherwise the active target is kept (2.7.0: until then any close
+# selected stderr, so closing the log file while the ring was active sent every
+# later event to stderr).
 fn sakshi_output_file_close(): i64 {
     if (_sk_file_fd >= 0) {
         syscall(_SK_SYS_CLOSE, _sk_file_fd);
         _sk_file_fd = 0 - 1;
     }
-    _sk_output_target = SK_OUT_STDERR;
+    if (_sk_output_target == SK_OUT_FILE) { _sk_output_target = SK_OUT_STDERR; }
     return 0;
 }
 
@@ -88,6 +91,11 @@ fn _sk_write_file(buf, len): i64 {
 var _sk_ring_buf: u8[4096];
 var _sk_ring_write: i64 = 0;
 var _sk_ring_count: i64 = 0;
+# The cursor of the oldest whole event still in the ring (2.7.0). Like
+# _sk_ring_write it only grows (until a clear), and write - tail <= 4096. The
+# writer advances it past every event the next one will overwrite, so a read
+# can start on an event: until 2.7.0 a wrapped ring's window started mid-event.
+var _sk_ring_tail: i64 = 0;
 
 # Enable ring buffer output.
 # Emits a metadata event (level=0xFF) describing the binary format.
@@ -126,6 +134,18 @@ fn _sk_ring_get(ring, c, dst, n): i64 {
     return 0;
 }
 
+# Internal: the size (header + message) of the ring event whose header starts at
+# cursor c. Its msg_len is one load16, unless it straddles the ring's end, where
+# its two bytes are put back together in a local first.
+fn _sk_ring_event_size(c): i64 {
+    var off = (c + 10) & 0xFFF;
+    if (off < 4095) { return _SK_BIN_HDR_SIZE + load16(&_sk_ring_buf + off); }
+    var f[8];
+    store8(&f, load8(&_sk_ring_buf + 4095));
+    store8(&f + 1, load8(&_sk_ring_buf));
+    return _SK_BIN_HDR_SIZE + load16(&f);
+}
+
 # Write a binary event into the ring buffer.
 # ts: pre-computed timestamp (callers share one _sk_now_ns per event)
 # level: log level, category: error category (0 for trace events)
@@ -159,8 +179,17 @@ fn _sk_write_ring_event(ts, level, category, msg, msg_len): i64 {
     store8(&hdr + 9, category);
     store16(&hdr + 10, m_len);
 
-    # Header, then message, each in at most two copies across the wrap.
+    # Evict the oldest whole events this one will overwrite (2.7.0): advance the
+    # tail past them while their headers are still intact, until the event fits
+    # (w + 12 + m_len - t <= 4096). The event is at most 4096 bytes, so the bound
+    # is at most w, where the ring is empty, and the tail never passes it.
     var w = _sk_ring_write;
+    var t = _sk_ring_tail;
+    var keep = w + 12 + m_len - 4096;
+    while (t < keep) { t = t + _sk_ring_event_size(t); }
+    _sk_ring_tail = t;
+
+    # Header, then message, each in at most two copies across the wrap.
     _sk_ring_put(&_sk_ring_buf, w, &hdr, 12);
     _sk_ring_put(&_sk_ring_buf, w + 12, msg, m_len);
     _sk_ring_write = w + 12 + m_len;
@@ -170,35 +199,43 @@ fn _sk_write_ring_event(ts, level, category, msg, msg_len): i64 {
 }
 
 # Read raw ring buffer bytes into dst. Returns bytes read.
-# Reads the most recent data (up to 4096 bytes).
-# Caller must ensure dst points to a buffer of at least max_len bytes.
-# Once the ring has wrapped, the window starts inside an event, so decoding it
-# from offset 0 is refused, and a window that starts inside a run of NUL (or
-# 0x01-0x05, 0x0A, 0x0B) bytes of a logged message can decode as fabricated
-# records first. Finding the oldest whole event is roadmap work (2.7.0).
+# Reads the most recent whole events: the window starts on an event and ends at
+# the newest one, so sakshi_ring_decode_event takes it from offset 0 to its end.
+# At most 4096 bytes, and at most max_len: when the events held do not all fit,
+# the oldest are left out, and a max_len below the newest event's size reads
+# nothing. Caller must ensure dst points to a buffer of at least max_len bytes.
+# Until 2.7.0 a wrapped ring's window was its last 4096 bytes, which started
+# inside an event: decoding it from offset 0 was refused, and a window that
+# started inside a run of NUL bytes of a logged message decoded as fabricated
+# records first.
 fn sakshi_ring_read_raw(dst, max_len): i64 {
-    var avail = _sk_ring_write;
-    if (avail > 4096) { avail = 4096; }
-    if (avail > max_len) { avail = max_len; }
-    if (avail < 0) { avail = 0; }     # a negative max_len reads nothing
-    _sk_ring_get(&_sk_ring_buf, _sk_ring_write - avail, dst, avail);
+    var w = _sk_ring_write;
+    var start = _sk_ring_tail;
+    if (max_len < 0) { max_len = 0; }   # a negative max_len reads nothing
+    while (start < w && w - start > max_len) { start = start + _sk_ring_event_size(start); }
+    if (start > w) { start = w; }
+    var avail = w - start;
+    _sk_ring_get(&_sk_ring_buf, start, dst, avail);
     return avail;
 }
 
-# Get the number of events written to the ring buffer
+# Get the number of events written to the ring buffer since it was cleared. Once
+# it has wrapped the ring holds fewer: decode a read until it returns 0.
 fn sakshi_ring_event_count(): i64 {
     return _sk_ring_count;
 }
 
-# Get the number of bytes used in the ring buffer (capped at 4096)
+# Get the number of bytes the ring holds: its whole events, at most 4096, which
+# is what sakshi_ring_read_raw(dst, 4096) reads. Until 2.7.0 a wrapped ring
+# answered 4096, counting the part of an event already overwritten.
 fn sakshi_ring_len(): i64 {
-    if (_sk_ring_write > 4096) { return 4096; }
-    return _sk_ring_write;
+    return _sk_ring_write - _sk_ring_tail;
 }
 
 # Clear the ring buffer
 fn sakshi_ring_clear(): i64 {
     _sk_ring_write = 0;
+    _sk_ring_tail = 0;
     _sk_ring_count = 0;
     return 0;
 }
@@ -206,9 +243,12 @@ fn sakshi_ring_clear(): i64 {
 # Decode one binary event from buf into a text line in dst.
 # Returns total bytes consumed from buf (header + msg), or 0 when buf holds less
 # than one event or its header is rejected (a level sakshi never writes, or
-# msg_len > 4084): a wrapped ring's window starts mid-event and is refused (see
-# sakshi_ring_read_raw). The message bytes are copied as they are, control bytes
-# included (CWE-117: strip or escape them before logging untrusted text).
+# msg_len > 4084). sakshi_ring_read_raw's window starts on an event since 2.7.0,
+# so it decodes from offset 0 to its end. The atomic ring's window starts
+# mid-event once it has wrapped (sakshi_aring_read_raw), and the checks here
+# usually refuse it. The ring keeps the message's bytes as they are; the line
+# escapes its control bytes, as the text targets do (2.7.0, CWE-117; see
+# _sk_buf_write_text).
 # Writes text "[timestamp] [LEVEL] msg\n" into dst, returns text len via out_text_len ptr.
 # A line longer than dst_cap is cut to exactly dst_cap bytes ending in "...\n"
 # (2.6.0; until then it lost its newline — see _sk_fmt_end in format.cyr).
@@ -223,10 +263,11 @@ fn sakshi_ring_decode_event(buf, buf_len, dst, dst_cap, out_text_len): i64 {
     var level = load8(buf + 8);
     var msg_len = load16(buf + 10);
 
-    # Reject a header whose level is not one sakshi ever writes. After the ring
-    # wraps, sakshi_ring_read_raw hands back a window that starts MID-EVENT, so
-    # the first 12 bytes the decoder sees are message payload, not a header —
-    # and payload is caller data. Validating the level against the set
+    # Reject a header whose level is not one sakshi ever writes. After the
+    # atomic ring wraps, sakshi_aring_read_raw hands back a window that starts
+    # MID-EVENT (the plain ring's starts on an event since 2.7.0), so the first
+    # 12 bytes the decoder sees are message payload, not a header, and payload
+    # is caller data. Validating the level against the set
     # _sk_level_str knows (0-5 log, 10-11 span, 255 meta; by construction since
     # 2.6.1) turns a silent misparse of arbitrary bytes into a caller-visible
     # "cannot decode", and makes a forged header planted inside a logged string
@@ -379,7 +420,12 @@ fn _sk_write_aring_event(ts, level, category, msg, msg_len): i64 {
 # Read the most recent atomic-ring bytes into dst (up to 4096). Thread-safe
 # (single reader): the cursor is loaded atomically. Returns bytes read.
 # Caller must ensure dst has room for at least max_len bytes. After a wrap the
-# window starts mid-event, as for sakshi_ring_read_raw.
+# window starts mid-event: its first bytes can be part of an event, so the
+# decoder refuses it or, inside a run of NUL bytes of a message, decodes a
+# fabricated record first. The plain ring tracks its oldest whole event since
+# 2.7.0; this one does not. A producer reserves its range before it writes the
+# header, so a lock-free tail could read a header not yet there. Generation-
+# stamped slots (the roadmap's atomic ring layout v2) are what closes it.
 fn sakshi_aring_read_raw(dst, max_len): i64 {
     var w = atomic_load(&_sk_aring_write);
     var avail = w;
@@ -390,12 +436,11 @@ fn sakshi_aring_read_raw(dst, max_len): i64 {
     return avail;
 }
 
-# Cumulative count of events refused because their reserved range had already
-# been re-issued. Internal (underscore) on purpose, exactly as
-# _sk_spans_dropped_count is in span.cyr: it exists so the test suite can assert
-# the drop path and so a consumer chasing lost events can read it. Promoting it
-# to documented public API is new surface and therefore a MINOR, not this patch.
-fn _sk_aring_dropped_count(): i64 {
+# Cumulative count of atomic-ring events dropped because their reserved range
+# had already been re-issued (a producer was lapped). Never reset. A consumer
+# chasing lost events reads it. Public since 2.7.0; it was the private
+# _sk_aring_dropped_count.
+fn sakshi_aring_dropped_count(): i64 {
     return atomic_load(&_sk_aring_dropped);
 }
 
@@ -493,13 +538,14 @@ fn sakshi_output_udp(ip, port): i64 {
     #endif
 }
 
-# Close UDP socket, revert to stderr
+# Close the UDP socket. If UDP is the active target, output reverts to stderr;
+# otherwise the active target is kept (2.7.0, as sakshi_output_file_close).
 fn sakshi_output_udp_close(): i64 {
     if (_sk_udp_fd >= 0) {
         syscall(_SK_SYS_CLOSE, _sk_udp_fd);
         _sk_udp_fd = 0 - 1;
     }
-    _sk_output_target = SK_OUT_STDERR;
+    if (_sk_output_target == SK_OUT_UDP) { _sk_output_target = SK_OUT_STDERR; }
     return 0;
 }
 
@@ -549,8 +595,8 @@ fn sakshi_ipv4(a, b, c, d): i64 {
 #   fn my_hook(ts, level, category, msg, msg_len, sixth)
 #     ts       — monotonic nanoseconds, shared across the event
 #     level    — SK_* log level, or SK_SPAN_ENTER (10) / SK_SPAN_EXIT (11)
-#     category — 0 (ERR_CAT_NONE) on every event in 2.6; reserved for an
-#                error-carrying log call (sakshi_log_err, roadmap 2.7.0)
+#     category — 0 (ERR_CAT_NONE) on every event in 2.6 and 2.7; reserved for
+#                an error-carrying log call (sakshi_log_err, roadmap 2.8.0)
 #     msg      — message / span-name pointer (NOT NUL-terminated). For
 #                SK_SPAN_EXIT it is the pointer the matching enter received.
 #     msg_len  — byte length of msg
@@ -588,7 +634,7 @@ fn sakshi_ipv4(a, b, c, d): i64 {
 #   offset 8  + i*32 + 24    value byte length
 #
 # No accessor functions are exported yet; they arrive with sakshi_log_fields
-# (roadmap 2.7.0). Read it with `load64`:
+# (roadmap 2.8.0). Read it with `load64`:
 #
 #   var n = load64(fields);
 #   var key     = load64(fields + 8 + i * 32);
@@ -626,10 +672,11 @@ fn sakshi_set_emit_hook(fp): i64 {
     return 0;
 }
 
-# Uninstall the subscriber and revert output to stderr.
+# Uninstall the subscriber. If the hook is the active target, output reverts to
+# stderr; otherwise the active target is kept (2.7.0, as sakshi_output_file_close).
 fn sakshi_clear_emit_hook(): i64 {
     _sk_emit_hook = 0;
-    _sk_output_target = SK_OUT_STDERR;
+    if (_sk_output_target == SK_OUT_HOOK) { _sk_output_target = SK_OUT_STDERR; }
     return 0;
 }
 

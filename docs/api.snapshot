@@ -9,6 +9,7 @@ error::sakshi_err_with_ctx/3
 error::sakshi_is_err/1
 error::sakshi_is_ok/1
 output::sakshi_aring_clear/0
+output::sakshi_aring_dropped_count/0
 output::sakshi_aring_event_count/0
 output::sakshi_aring_len/0
 output::sakshi_aring_read_raw/2
@@ -35,6 +36,7 @@ span::sakshi_span_enter/2
 span::sakshi_span_enter_at/3
 span::sakshi_span_exit/0
 span::sakshi_span_exit_at/1
+span::sakshi_spans_dropped_count/0
 span::sakshi_trace_id/0
 span::sakshi_trace_id_hi/0
 span::sakshi_trace_id_lo/0

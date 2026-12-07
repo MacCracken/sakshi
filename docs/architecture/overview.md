@@ -32,7 +32,7 @@ Application code
       └─ _sk_emit_ts()                      — the one target dispatcher (2.6.1)
            │
            ├─ BINARY targets — no text formatting at all, 12-byte header + raw bytes
-           │    → ring buffer   (4KB circular, overwrite-oldest, in-memory)
+           │    → ring buffer   (4KB circular, evicts whole oldest events, in-memory)
            │    → atomic ring   (4KB, lock-free multi-producer reservation writer)
            │    → UDP           (sendto; Linux only: unavailable on Windows PE,
            │                     macOS, AGNOS and cx)
@@ -65,9 +65,11 @@ Matches the agnosys packed error pattern that benchmarks at 6ns (1.8x faster tha
 
 Fixed buffer output: `[timestamp] [LEVEL] message`
 
-No heap. No serde. No format strings. Bulk copies into a 256-byte buffer. The
-message bytes are written as they are, control bytes included (CWE-117; escaping
-them is planned for 2.7.0).
+No heap. No serde. No format strings. Bulk copies into a 256-byte buffer. Since
+2.7.0 a message's or span name's control bytes (C0 and DEL) are escaped as `\n`,
+`\r`, `\t` or `\xHH`, so one event is one line (CWE-117). A word-at-a-time scan
+finds them, and a message without any is still one bulk copy. The binary targets
+and the hook keep the bytes as they are.
 
 ## Consumers
 

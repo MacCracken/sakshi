@@ -17,6 +17,7 @@
 #           sakshi_set_level, sakshi_get_level
 #   Span:   sakshi_span_enter, sakshi_span_exit, sakshi_span_depth,
 #           sakshi_span_enter_at, sakshi_span_exit_at (level-gated),
+#           sakshi_spans_dropped_count,
 #           sakshi_trace_set, sakshi_trace_id,
 #           sakshi_trace_set_128, sakshi_trace_id_hi, sakshi_trace_id_lo
 #   Output: sakshi_set_output_fd, sakshi_set_output,
@@ -24,7 +25,7 @@
 #           sakshi_output_buffer, sakshi_ring_read_raw, sakshi_ring_len,
 #           sakshi_ring_clear, sakshi_ring_event_count, sakshi_ring_decode_event,
 #           sakshi_output_atomic_ring, sakshi_aring_read_raw, sakshi_aring_len,
-#           sakshi_aring_clear, sakshi_aring_event_count,
+#           sakshi_aring_clear, sakshi_aring_event_count, sakshi_aring_dropped_count,
 #           sakshi_output_udp, sakshi_output_udp_close, sakshi_ipv4,
 #           sakshi_set_emit_hook, sakshi_clear_emit_hook,
 #           sakshi_output_chrome_trace, sakshi_output_chrome_trace_close

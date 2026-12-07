@@ -229,18 +229,10 @@ fn sakshi_span_depth(): i64 {
     return _sk_span_depth;
 }
 
-# Cumulative count of spans refused because the stack was full.
-#
-# Deliberately NOT prefixed as public API: it exists so the test suite can assert
-# the drop path, and so a consumer debugging lost traces can read it. Promoting
-# it to a documented accessor is a MINOR change (new public surface).
-#
-# This said "left for 2.5.0", and 2.5.0 is now shipped — but as the P(-1)
-# hardening sweep, which adds no features by definition. It goes with the
-# sakshi_log_err / sakshi_log_fields arc, which the roadmap moved for the same
-# reason; 2.6.0 became the toolchain and consumer-issue minor instead, so that
-# arc is now 2.7.0. It is a one-line alias whenever that release is cut.
-fn _sk_spans_dropped_count(): i64 {
+# Cumulative count of spans refused because the stack was full (16 deep). Never
+# reset. A consumer chasing lost spans reads it. Public since 2.7.0; it was the
+# private _sk_spans_dropped_count.
+fn sakshi_spans_dropped_count(): i64 {
     return _sk_spans_dropped;
 }
 

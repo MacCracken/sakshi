@@ -5,9 +5,10 @@
 # left, past them), its level bytes swapped for ones sakshi writes and ones it
 # does not, bytes flipped, junk appended, headers forged inside messages. Each
 # stream is decoded from its start into a buffer of a random size from 0 to 299.
-# Then _sk_fmt_line and _sk_fmt_span format random messages (ASCII, and UTF-8
-# cut at random points) at random caps, with timestamps of 0, i64::MIN,
-# i64::MAX and random values, and lengths from -4 to 599.
+# Then _sk_fmt_line and _sk_fmt_span format random messages (ASCII, UTF-8 cut
+# at random points, and since 2.7.0 control-heavy bytes 0-127) at random caps,
+# with timestamps of 0, i64::MIN, i64::MAX and random values, and lengths from
+# -4 to 599.
 #
 # Every input and output is its own alloc() block. Under `cyrius fuzz --poison`
 # a write past either end of one hits a redzone and stops the run (exit 86);
@@ -19,6 +20,8 @@
 #           written ends in a newline.
 #   format  returns at most cap bytes, at least 1 when cap > 0, ending in a
 #           newline; a cut line (exactly cap bytes) of UTF-8 input is UTF-8.
+#   both    no raw control byte (< 0x20, or 0x7F) before the final newline
+#           (2.7.0: the text lines escape them, CWE-117).
 #
 # Output is clock-independent: the stream is written with fixed timestamps and
 # the generator has a fixed seed, so the digest, which every decoded and
@@ -55,6 +58,18 @@ fn _fz_mix_bytes(p, n): i64 {
 }
 
 # 1 when buf[0, n) is well-formed UTF-8 (RFC 3629).
+# 1 when buf[0, n - 1) holds no byte below 0x20 and no 0x7F: every control
+# byte a line carries is escaped, and only its final newline is raw (2.7.0).
+fn _fz_no_ctl(buf, n): i64 {
+    var i = 0;
+    while (i + 1 < n) {
+        var c = load8(buf + i);
+        if (c < 32 || c == 127) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
 fn _fz_utf8(buf, n): i64 {
     var i = 0;
     while (i < n) {
@@ -222,6 +237,7 @@ fn _fz_decode_one(): i64 {
             if (t < 1) { return 6; }
             if (load8(dst + t - 1) != 10) { return 7; }
         }
+        if (_fz_no_ctl(dst, t) == 0) { return 8; }
         _fz_mix(c2);
         _fz_mix(t);
         _fz_mix_bytes(dst, t);
@@ -242,10 +258,17 @@ fn _fz_fmt_one(): i64 {
     var mb = mlen;
     if (mb < 1) { mb = 1; }
     var msg = alloc(mb);
-    var utf = _fz_rnd() % 2;
+    var utf = _fz_rnd() % 3;
     var i = 0;
     while (i < mlen) {
         if (utf == 0) { store8(msg + i, 33 + _fz_rnd() % 90); }
+        # Control-heavy: about half the bytes below 0x20 or 0x7F (2.7.0).
+        if (utf == 2) {
+            var cb2 = _fz_rnd() % 128;
+            if (_fz_rnd() % 2 == 0) { cb2 = _fz_rnd() % 33; }
+            if (cb2 == 32) { cb2 = 127; }
+            store8(msg + i, cb2);
+        }
         if (utf == 1) {
             # Whole UTF-8 sequences of 1 to 4 bytes, the last one cut where
             # the message ends.
@@ -289,6 +312,7 @@ fn _fz_fmt_one(): i64 {
     if (whole == 1 && n == cap && cap >= 4) {
         if (_fz_utf8(dst, n) == 0) { return 15; }
     }
+    if (_fz_no_ctl(dst, n) == 0) { return 16; }
     _fz_mix(n);
     _fz_mix_bytes(dst, n);
     return 0;

@@ -18,10 +18,11 @@ In Advaita Vedanta, the *sakshi* is pure observer-consciousness — always prese
 - **Cyrius-native** — first crate designed for Cyrius, not ported from Rust. No serde, no thiserror, no tracing crate abstractions
 - **Foundational** — every AGNOS Cyrius project includes sakshi. It is the first dependency.
 - **Tiny** — the witness should be invisible. Measured on x86_64 with `CYRIUS_DCE=1`
-  (cyrius 6.7.18, 2.6.1): a program that includes sakshi and logs one line carries about
-  12.2 KB of sakshi code and 9 KB of static data (mostly the two 4 KiB rings, which DCE
+  (cyrius 6.7.18, 2.7.0): a program that includes sakshi and logs one line carries about
+  15.2 KB of sakshi code and 9 KB of static data (mostly the two 4 KiB rings, which DCE
   keeps, as it keeps every global); including sakshi without calling it costs 1.8 KB of
-  code. The 2-3 KB the project started with remains the aspiration.
+  code. 2.7.0's control-byte escaping added 3.2 KB of the 15.2. The 2-3 KB the project
+  started with remains the aspiration.
 
 ## Architecture
 
@@ -123,11 +124,13 @@ Constraints the bundle carries (the same as `src/lib.cyr`):
   call `sakshi_clock_init()` before starting threads.
 - Text lines are at most 256 bytes; a longer one is cut and ends in `...` and a
   newline, never inside a UTF-8 sequence.
-- The text targets write message bytes as they are, control bytes included. A
-  newline or NUL in a logged string starts a new line, and under journald a new
-  record whose `<N>` prefix sets its priority (CWE-117). Strip or escape control
-  bytes (at least NUL, CR, LF) before logging untrusted text. Escaping them in
-  sakshi is planned for 2.7.0.
+- The text targets (stderr, the file, `sakshi_ring_decode_event`) escape a
+  message's and a span name's control bytes since 2.7.0: C0 bytes and DEL are
+  written `\n`, `\r`, `\t` or `\xHH`, so a logged string cannot start a new
+  line or forge a journald record (CWE-117). Every other byte is written as it
+  is, a backslash included, so the escape is not reversible. The ring, atomic
+  ring and UDP targets and the hook get the bytes as they are; the chrome trace
+  escapes them as JSON.
 - A span's name is borrowed, not copied: it must stay valid and unchanged until
   the matching exit, which reads it again.
 - A subscriber hook runs inside the logging call. In a single-threaded program,
@@ -143,6 +146,12 @@ Constraints the bundle carries (the same as `src/lib.cyr`):
   runtime does not reopen fds 0-2 at start, as libc does for set-id programs.
   A program that can be started that way should open `/dev/null` onto a closed
   fd 0-2 before it opens anything, or select another target first.
+- `sakshi_ring_read_raw` returns the ring's newest whole events (since 2.7.0),
+  so `sakshi_ring_decode_event` takes the window from offset 0 to its end, even
+  after the ring has wrapped. A `max_len` smaller than the events held leaves the
+  oldest out. `sakshi_aring_read_raw` returns the atomic ring's last bytes:
+  once it has wrapped, that window starts inside an event, and the decoder
+  refuses it.
 - UDP output is unencrypted and unauthenticated.
 - Monotonic timestamps overflow i64 after ~292 years of uptime.
 - Zero heap allocation.
@@ -171,11 +180,13 @@ Packed i64: `[63:32 context] [31:16 category] [15:0 error code]`
 - `sakshi_err_with_ctx(code, cat, ctx)` — caller-defined 32-bit context (source hash, span ID)
 - `sakshi_err_at_span(code, cat)` — context = current span depth
 
-Nothing is range-checked: code and category keep their low 16 bits and the context
-its low 32, read back unsigned. So a code of 0x10000 or more wraps (0x10000 with
-`ERR_CAT_NONE` packs to 0, which `sakshi_is_ok` calls success): map a foreign code
-into 0..0xFFFF before packing it. A context of 0x80000000 or more makes the packed
-value negative; test it with `sakshi_is_err` / `sakshi_is_ok`, never a sign compare.
+A code or category outside 0..0xFFFF, negative included, is stored as 0xFFFF
+(since 2.7.0; before, each kept its low 16 bits, so 0x10000 with `ERR_CAT_NONE`
+packed to 0, which `sakshi_is_ok` calls success). 0xFFFF is also a valid value, so
+map a foreign code (a negative errno, say) into 0..0xFFFE first if you need it back
+exactly. The context keeps its low 32 bits, read back unsigned. A context of
+0x80000000 or more makes the packed value negative; test it with `sakshi_is_err` /
+`sakshi_is_ok`, never a sign compare.
 
 | Category | Value | Domain |
 |----------|-------|--------|

@@ -367,14 +367,14 @@ fn _ar_worker(arg): i64 {
     return 0;
 }
 sakshi_aring_clear();
-var ar_d0 = _sk_aring_dropped_count();
+var ar_d0 = sakshi_aring_dropped_count();
 sakshi_output_atomic_ring();
 var ar_w0 = _sk_aring_write;
 _tt_spawn(&_ar_worker, 4);
 atomic_store(&tt_go, 1);
 _tt_join(4);
 var ar_total = 4 * ar_per;
-var ar_dropped = _sk_aring_dropped_count() - ar_d0;
+var ar_dropped = sakshi_aring_dropped_count() - ar_d0;
 assert_eq(sakshi_aring_event_count() + ar_dropped, ar_total + 1, "12000 events and the META: each counted or dropped");
 var ar_bytes = (ar_total / 2) * (12 + 7) + (ar_total / 2) * (12 + 13);
 assert_eq(_sk_aring_write - ar_w0, ar_bytes, "the cursor moved by exactly their sizes, header and message");

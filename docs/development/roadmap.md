@@ -1,7 +1,7 @@
 # Sakshi Development Roadmap
 
-> **Released: v2.6.1. In development: v2.6.2** (pin: cyrius 6.7.18; the bundle uses `const`, so it
-> needs cyrius ≥ 6.7.2). One portable source builds for Linux x86_64 and aarch64, Windows PE,
+> **Current: v2.7.0** (pin: cyrius 6.7.18; the bundle needs cyrius ≥ 6.7.3, for `const` and,
+> since 2.7.0, `bool`). One portable source builds for Linux x86_64 and aarch64, Windows PE,
 > macOS (x86_64 and arm64), AGNOS and the cx bytecode target. CI runs every test file natively,
 > under qemu-aarch64, under wine (PE) and on cxvm, compiles them for AGNOS and both Mach-O
 > targets, and runs the clock fallback under `qemu-x86_64 -cpu qemu64` (an x86 CPU with no
@@ -34,71 +34,30 @@
 
 ---
 
-## 2.6.2 — the patch batch
+## 2.7.x — patches
 
-Patch-sized: CI, docs, hardware runs and upstream filings. None changes the public API or what
-a correct program sees. Done so far (CHANGELOG [2.6.2]): the actions on their Node 24 majors
-and pinned by SHA, one composite action for the toolchain install, row floors on every run lane,
-the fork and fd-2 limits documented, the CHANGELOG's headings matched to the tags, and every
-upstream item below filed as an issue in its own repo. What is left needs hardware:
+No sakshi code change is queued. What is open needs hardware or another repo.
 
-- **Windows** (e.g. cyrius's cass). The append fix and the QPC clock were verified under wine
-  only. 2.5.3 checked the append: a DCE-off PE built by cyrius 6.6.2 left 1 line after two
-  sessions, and one built by 6.6.6 left 2. 2.5.4 moved the reference clock to
-  QueryPerformanceCounter. Run the two-session probe: the log must hold both lines, the second
-  timestamp later than the first by the real gap. The same run can confirm that `Sleep(10)`
-  calibration windows clear 2.6.1's 5 ms floor. Tests that write `/tmp/...` resolve to `C:\tmp`
-  there.
-- **macOS** (arm64 and Intel, e.g. cyrius's ecb and ach). cyrius 6.6.5 and later route `sendto`
-  on both Mach-O arches. A run that sends a datagram through the stdlib on each unblocks lifting
-  sakshi's UDP refusal (2.10.0).
-
-Neither changes code, so 2.6.2 can be tagged without them; they then move to 2.6.3 or ride
-2.7.0.
-
-### Filed in other repos (no sakshi code; tracked there)
-
-- **vani: `sakshi_clock_init()` in place of `_sk_cpuid_invariant_tsc` / `_sk_clock_init`.**
-  vani `docs/development/issues/2026-12-07-observability-enable-uses-sakshi-privates.md`.
-  Waits on a cyrius stdlib with sakshi ≥ 2.6.0 (6.7.18 carries 2.5.10).
-- **yukti: drop `_yk_sakshi_clock_guard`**, which writes `_sk_clock_init_done` to work around
-  the exit 2.6.0 removed. yukti
-  `docs/development/issues/2026-12-07-sakshi-clock-guard-obsolete-after-sakshi-2-6.md`. Waits on
-  the same.
-- **vidya** moves off `_sk_now_ns` once 2.8.0 has a public timestamp; nothing to file before then.
-
-## 2.7.0 — the output-changing hardening
-
-The fixes the 2.6.1 audit deferred because they change output. Each is a small, separate
-change; ship them as one minor, with its closeout pass.
-
-- **Neutralise control bytes on the text targets (CWE-117 / CWE-150).** Leads the release:
-  rated MEDIUM in the [2.6.1 audit](../audit/2026-12-07-2.6.1-audit.md) (SK-2026-12-03).
-  - The stderr and file targets, and `sakshi_ring_decode_event`, copy message bytes as
-    they are. Under journald a NUL or LF ends the record, and a following `<N>` sets the
-    priority of the next one. `<0>` is wall-broadcast to every terminal.
-  - Escape C0 bytes and DEL in messages and span names (`\n`, `\r`, `\t`, `\x00`, ...),
-    reusing the chrome trace's escape table.
-  - Scan a word at a time, so a clean message costs a few instructions per 8 bytes.
-  - tracing-subscriber made the same change for ANSI escapes (CVE-2025-58160).
-  - README and `docs/architecture/overview.md` say this is planned for 2.7.0; update both.
-- **Saturate an out-of-range error code or category at 0xFFFF instead of masking it**
-  (SK-2026-12-19). Then `sakshi_err_new(0x10000, ERR_CAT_NONE)` can no longer pack to success.
-- **Decode a wrapped ring** (the rest of SK-2026-08).
-  - Once the 4 KiB ring has wrapped, `sakshi_ring_read_raw` returns a window that starts
-    mid-event. The decoder refuses it, or first decodes a NUL run as fabricated FATAL
-    records.
-  - Track the oldest whole event (a ring tail, advanced past the headers about to be
-    overwritten), and start reads on it.
-  - The atomic ring needs a CAS-advanced tail, or the limit documented.
-- **Closing a target that is not the active one leaves the active target alone.**
-  `sakshi_output_file_close`, `sakshi_output_udp_close` and `sakshi_clear_emit_hook` today
-  reset to stderr whatever is selected.
-- **Small API that rides the minor:**
-  - public `sakshi_spans_dropped_count` and `sakshi_aring_dropped_count`, one-line aliases
-    of the private counters;
-  - `: bool` returns on `sakshi_is_err` / `sakshi_is_ok`. Source-compatible; the minimum
-    toolchain becomes cyrius 6.7.3.
+- **Hardware runs (no code).**
+  - **Windows** (e.g. cyrius's cass). The append fix and the QPC clock were verified under wine
+    only. 2.5.3 checked the append: a DCE-off PE built by cyrius 6.6.2 left 1 line after two
+    sessions, and one built by 6.6.6 left 2. 2.5.4 moved the reference clock to
+    QueryPerformanceCounter. Run the two-session probe: the log must hold both lines, the
+    second timestamp later than the first by the real gap. The same run can confirm that
+    `Sleep(10)` calibration windows clear 2.6.1's 5 ms floor. Tests that write `/tmp/...`
+    resolve to `C:\tmp` there.
+  - **macOS** (arm64 and Intel, e.g. cyrius's ecb and ach). cyrius 6.6.5 and later route
+    `sendto` on both Mach-O arches. A run that sends a datagram through the stdlib on each
+    unblocks lifting sakshi's UDP refusal (2.10.0).
+- **Filed in other repos (no sakshi code; tracked there).** Each waits on a cyrius stdlib with
+  sakshi ≥ 2.6.0 (6.7.18 carries 2.5.10).
+  - **vani: `sakshi_clock_init()` in place of `_sk_cpuid_invariant_tsc` / `_sk_clock_init`.**
+    vani `docs/development/issues/2026-12-07-observability-enable-uses-sakshi-privates.md`.
+  - **yukti: drop `_yk_sakshi_clock_guard`**, which writes `_sk_clock_init_done` to work
+    around the exit 2.6.0 removed. yukti
+    `docs/development/issues/2026-12-07-sakshi-clock-guard-obsolete-after-sakshi-2-6.md`.
+  - **vidya** moves off `_sk_now_ns` once 2.8.0 has a public timestamp; nothing to file
+    before then.
 
 ## 2.8.0 — errors meet logs: structured events
 
@@ -162,6 +121,10 @@ Filtering is one global, `_sk_log_level`.
   process, so it applies only until a program starts a thread. A per-thread one needs
   thread-local state, which sakshi does not have; the stdlib's TLS slots are in
   `lib/thread.cyr`, outside sakshi's two leaves.
+- **Escape C1 controls and bidi / format characters on the text targets** (SK-2026-12-24,
+  2.7.0 audit). 2.7.0 escapes C0 and DEL. U+0080-U+009F (`C2 9B` is CSI) and U+202A-U+202E /
+  U+2066-U+2069 (Trojan Source) pass as UTF-8. None ends a record, but some terminals honour
+  C1, and bidi characters reorder a displayed line. It changes the output of valid UTF-8 text.
 - **Rate limiting and sampling:** drop repeated events and/or sample 1 in K on high-volume
   paths. spdlog's `dup_filter_sink` is the same idea.
 - **A level from the environment.** The old plan, `sakshi_init_from_env` on cyrius's
@@ -188,7 +151,9 @@ Filtering is one global, `_sk_log_level`.
   reference.
 - **Atomic ring layout v2.** A producer can still be lapped while it copies. Closing that
   needs generation-stamped slots or a CAS commit, versioned through the ring metadata
-  event's format byte.
+  event's format byte. The same stamps give the atomic ring what the plain ring got in 2.7.0:
+  a read that starts on its oldest whole event. A lock-free tail without them could read a
+  header a producer has reserved but not yet written, so 2.7.0 documents the limit instead.
 
 ## Blocked on cyrius (upstream)
 

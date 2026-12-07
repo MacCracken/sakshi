@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Sakshi.
 
 1. Install the Cyrius toolchain named by the `cyrius` pin in `cyrius.cyml` (the
    `cyrius` CLI switches to the pinned version when it is installed). sakshi needs
-   at least 6.7.2 (`const`).
+   at least 6.7.3 (`bool`, since 2.7.0; `const` needs 6.7.2).
 2. Clone this repository and run `cyrius deps` (it vendors the stdlib leaves into
    `lib/`, hash-locked by the committed `cyrius.lock`).
 3. `sh scripts/test.sh` runs the test suite plus the raw-include check of the bundle.

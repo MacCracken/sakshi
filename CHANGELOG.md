@@ -5,6 +5,199 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-07
+
+### Security
+
+See [`docs/audit/2026-12-07-2.7.0-audit.md`](docs/audit/2026-12-07-2.7.0-audit.md).
+
+- **Fixed, MEDIUM: SK-2026-12-03, control bytes on the text targets (CWE-117, CWE-150).** stderr, the file target and
+  `sakshi_ring_decode_event` copied a message's bytes, and a span name's, as they were. A logged string holding
+  `\n[0] [FATAL] forged` wrote a second line. Under journald a NUL or LF ended the record, and a following `<N>` set
+  the next record's priority (`<0>` is wall-broadcast). Every C0 byte (0x00-0x1F) and DEL is now written as `\n`,
+  `\r`, `\t`, or `\xHH` (lowercase hex), so one event is one line.
+  - **Unchanged:** every other byte, a backslash and UTF-8 included. So the escape is not reversible for a message
+    that holds a backslash; its job is one record per line and no terminal control. The ring, atomic ring and UDP
+    targets and the hook still get the bytes as they are, and the chrome trace has always escaped them as JSON.
+  - **The cut.** An escape is written whole or not at all, and a cut line never ends in half of one (`\x1` or a
+    lone `\`): the escape the cut would split is dotted out, as 2.6.1 dots out a split UTF-8 sequence. The line is
+    still exactly its cap, ending in `...\n`.
+  - **Tests.** Every byte value at every position of 7-, 8-, 13- and 16-byte messages, over 8 fillers. Every C0 byte
+    and DEL through `_sk_fmt_line`, and the forged line. Messages mixing escapes and text, at every cap from 0 to
+    259, through a message line, ENTER and EXIT. The ring keeping the raw bytes while its decoder escapes them. The
+    file target read back. Each rule was shown to fail on a mutant: escaping off, and the half-escape fix off. The
+    ring-decode fuzz harness gained a control-heavy message kind and the rule that no raw control byte comes before
+    the final newline.
+  - tracing-subscriber made the same change for ANSI escapes (CVE-2025-58160).
+- **Fixed, LOW:**
+  - SK-2026-12-19, out-of-range error fields (below);
+  - the rest of SK-2026-08, the wrapped ring (below).
+- **Documented, LOW:**
+  - SK-2026-12-24: C1 controls and Unicode bidi / format characters still pass on the text targets. None can end a
+    line or a record. Escaping them changes valid UTF-8 output, so it is on the roadmap.
+  - SK-2026-12-25: the escape is not reversible, because a backslash is written as it is.
+
+### Added
+
+- **`sakshi_spans_dropped_count()` and `sakshi_aring_dropped_count()`.** The cumulative counts of spans refused by a
+  full stack and of atomic-ring events dropped because a producer was lapped. They were the private
+  `_sk_spans_dropped_count` / `_sk_aring_dropped_count`, kept private until a minor. No consumer outside sakshi
+  called those, so they are renamed, not aliased. The tests read the public names.
+
+### Changed — API
+
+- **`sakshi_is_err` / `sakshi_is_ok` return `: bool`** (were `: i64` answering 1 / 0). A cyrius `bool` reads as the
+  integer 0 or 1 everywhere, so an integer caller sees the same words, and `var b: bool = sakshi_is_ok(e)` now
+  type-checks.
+  - **The minimum toolchain becomes cyrius 6.7.3**, which introduced `bool`. It was 6.7.2 (`const`). The pin is
+    6.7.18.
+
+### Changed — what a correct program sees
+
+- **Closing a target that is not the active one leaves the active target alone.** `sakshi_output_file_close`,
+  `sakshi_output_udp_close` and `sakshi_clear_emit_hook` each selected stderr, whatever was active. A program that
+  closed its log file while the ring or the atomic ring was active sent every later event to stderr. Each now reverts
+  to stderr only when the target it closes is the active one. The fd or hook is still released either way.
+- **An out-of-range error code or category saturates at 0xFFFF** (SK-2026-12-19, LOW, documented in 2.6.1).
+  `sakshi_err_new` and `sakshi_err_with_ctx` kept each field's low 16 bits, so 0x10005 read back as `ERR_TIMEOUT`,
+  and `sakshi_err_new(0x10000, ERR_CAT_NONE)` packed to 0, which `sakshi_is_ok` calls success. A code or category
+  outside 0..0xFFFF, negative included, is now stored as 0xFFFF. Values in range pack exactly as before, and the
+  context is still a masked 32-bit field.
+  - **Migration:** a caller that packed a negative errno got its low 16 bits back (-2 as 0xFFFE) and now gets
+    0xFFFF. Map it into 0..0xFFFE first, as the README advised. Of the 15 calls in the ecosystem, the one that packs
+    a negated code (svara's `svara_log_err`) negates a negative code first, so it stays in range.
+- **Control bytes in a message or span name are escaped on the text targets.** See Security.
+- **A wrapped ring reads from its oldest whole event** (the rest of SK-2026-08, 2026-09-07 audit).
+  - **Before:** once the 4 KiB ring had wrapped, `sakshi_ring_read_raw` returned its last 4096 bytes, which started
+    inside an event. `sakshi_ring_decode_event` refused that window from offset 0, so a wrapped ring could not be
+    decoded through the public API at all. A window that started in a run of NUL bytes of a logged message decoded
+    as fabricated records first.
+  - **Now:** the writer keeps a tail, the oldest whole event still held, and advances it past every event the next
+    one overwrites, reading their headers while they are still intact. `sakshi_ring_read_raw` starts on that event and
+    ends at the newest. A `max_len` smaller than the events held leaves the oldest out, and one below the newest
+    event's size reads nothing; before, it returned the last `max_len` bytes, part of an event.
+  - `sakshi_ring_len()` is the bytes of whole events held, which is what a full read returns. It answered 4096 once
+    wrapped. `sakshi_ring_event_count()` still counts the events written since the last clear.
+  - **Tests.** 500 events of 13 to 109 bytes, NUL runs included, wrapping many times. After every write, the read
+    decodes whole from offset 0, ends at the newest event, and holds exactly the newest events that fit. Also: an
+    evicted length that straddles the ring's end, and `max_len` below, at and above event sizes. Without the tail
+    the suite fails 7 rows; with either byte of the straddling length read wrong, 3.
+  - **The atomic ring keeps the old window.** A producer reserves its range before it writes the header, so a
+    lock-free tail could read a header not yet written. Generation-stamped slots, the roadmap's atomic ring
+    layout v2, are what close it, so its readers and the decoder document the limit instead.
+
+### Changed — size
+
+A program that logs one line, against one that does not include sakshi, on x86_64 with `CYRIUS_DCE=1` and cyrius
+6.7.18:
+
+| | 2.6.2 | 2.7.0 |
+|---|---|---|
+| sakshi's code, logging one line | 12,011 B | 15,227 B |
+| sakshi's code, included but never called | 1,812 B | 1,812 B |
+| static data | 9,288 B | 9,304 B |
+
+The 3.2 KB is the escaping writer with its cut fix-up, and the ring's eviction. The dispatcher selects a target at
+run time, so DCE keeps every target's writer in a program that logs, the ring's included. The 16 B of static data
+came with `_sk_ring_tail`, the one new global (an i64). The DCE smoke is 42,216 B on x86_64
+(38,104 in 2.6.2) and 38,544 B on AGNOS (34,432).
+
+### Changed — CI
+
+- **The run lanes' row floors rise to 2.7.0's counts:** `sakshi.tcyr` must run at least 453 rows on aarch64, 436 on
+  qemu64, 383 on PE and 368 on cx (2.6.2 held them to 2.6.1's 371, 354, 309 and 294).
+
+### Changed — performance
+
+The escape costs a scan of every message and span name on the text path. On x86_64 with cyrius 6.7.18, the same
+toolchain for both columns.
+
+Bench, the median of 5 interleaved runs of each tree's `tests/bcyr/sakshi.bcyr`, at load 6-7. The rows not shown
+are within 1 ns:
+
+| | 2.6.2 | 2.7.0 |
+|---|---|---|
+| `trace_info` (stderr text line) | 621 ns | 623 ns |
+| `fmt_line` (the line alone, a 9-byte message) | 113 ns | 137 ns |
+| `span_cycle` | 1.254 us | 1.276 us |
+| `span_at_cycle` | 1.268 us | 1.300 us |
+| `ring_write` | 44 ns | 51 ns |
+| `log_kv_ring` | 110 ns | 116 ns |
+| `log_kv_ring_wide` | 137 ns | 141 ns |
+| `span_cycle_ring` | 136 ns | 143 ns |
+| `err_new` / `err_with_ctx` | 8 / 9 ns | 8 / 9 ns |
+
+A logged line's cost is the `write` syscall, which hides the scan: `trace_info` moved by 2 ns. User-space
+instructions and cycles per operation show it, from a `perf_event_open` harness (the median of 3 runs pinned to one
+core, measured earlier the same day at load 31-37, which a counter does not notice):
+
+| | 2.6.2 instr. | 2.7.0 instr. | 2.6.2 cycles | 2.7.0 cycles |
+|---|---|---|---|---|
+| `_sk_fmt_line`, 9-byte message | 1,750 | 2,086 | 727 | 890 |
+| `_sk_fmt_line`, 64-byte message | 1,987 | 2,660 | 810 | 1,092 |
+| `_sk_fmt_line`, 200-byte message | 2,599 | 4,275 | 1,035 | 1,694 |
+| `_sk_fmt_line`, 64 bytes holding 3 control bytes | 1,987 | 5,072 | 703 | 2,153 |
+| `trace_info` to /dev/null, 9-byte message | 2,211 | 2,548 | 1,251 | 1,450 |
+| `trace_info` to /dev/null, 64-byte message | 2,448 | 3,122 | 1,318 | 1,680 |
+| span enter + exit to /dev/null | 5,200 | 6,246 | 2,833 | 3,208 |
+| `sakshi_err_new` | 39 | 59 | 17 | 21 |
+| `sakshi_err_with_ctx` | 56 | 76 | 20 | 29 |
+| ring write, 9-byte message, full ring | 529 | 627 | 250 | 300 |
+| ring write, 200-byte message, full ring | 1,383 | 1,478 | 585 | 632 |
+| `sakshi_ring_read_raw`, 4096 bytes | 18,734 | 18,462 | 6,829 | 7,124 |
+
+- **The scan** tests 8 bytes at a time, with one formula that is exact per byte, so a clean word never drops to a byte
+  loop. It costs about 59 instructions per word, measured as the difference between the 64- and 200-byte rows
+  (17 words). cyrius compiles each operator to a push / pop sequence and does not inline, so the roadmap's "a few
+  instructions per 8 bytes" was not reachable.
+  - **How it got there.** A first version called a `hasless(w, 0x20) | haszero(w ^ 0x7F..7F)` function per word,
+    about 92 instructions per word. Writing it out in the loop, with its constants in locals, made it about 71. The
+    formula in place needs one operation fewer, about 59. On a 200-byte message: 5,109 → 4,572 → 4,275
+    instructions.
+- **A message with no control byte** is still one bulk copy, as in 2.6.2. The fix-up for a cut through an escape
+  runs only when the line was cut and held an escape.
+- **`sakshi_err_new` / `sakshi_err_with_ctx`** pay about 20 instructions for the two range checks.
+- **Considered and not taken:** one word test shared by the loop and the tail word, which clamps its last load to
+  the overlapping word. It saves 184 B of code, but its extra compare per word cost about 800 more instructions on
+  a 200-byte message.
+- **A ring write on a full ring** pays about 100 instructions to evict the event it overwrites. That is one
+  `load16` of its length, or two `load8`s when the length straddles the ring's end. A first version copied the 2
+  bytes out through `_sk_ring_get`, which cost 300.
+
+### Verified
+
+All on cyrius 6.7.18.
+
+- **Gates.** `sh scripts/check.sh` passes all 13 default gates. The four run lanes pass:
+  - `sakshi.tcyr`: 453 rows on x86_64 and aarch64 (qemu), 436 on x86_64 without an invariant TSC (qemu64), 383 on PE
+    (wine), 368 on cx (cxvm);
+  - every other unit on every lane;
+  - AGNOS and both Mach-O targets compile every unit.
+- **Mutation-checked.** Each new rule failed on a mutant built in a scratch copy:
+  - escaping off;
+  - the half-escape fix off;
+  - the ring tail never advanced;
+  - either byte of a straddling event length read wrong.
+- **Clean build.** From a fresh copy of the tree, `cyrius deps` vendors `lib/` to the committed lock (20 verified) and
+  `cyrius build` passes, with the lock unchanged. The smoke prints its three lines.
+- **Downstream.** Eight repos ran their whole tcyr suites twice, at their committed HEAD in scratch copies: on cyrius
+  6.7.18 as installed (sakshi 2.5.10), and on a copy of 6.7.18 whose `lib/sakshi.cyr` is this bundle (`CYRIUS_HOME`
+  and `cyrius deps --relock` in the copy). A deliberately broken bundle failed to compile, which shows the copy is
+  used.
+  - The results match file for file: mabda 33 files, patra 3, sandhi 10, vani 4, yantra 17, yukti 2, ushma 17 (whose
+    tests read the ring), jantu 55 (whose tests clear the hook).
+  - Three files differed in one run (patra's main suite, sandhi's rpc and server). On reruns they varied the same way
+    under 2.5.10. sandhi's `S2-12` backlog test is timing-sensitive.
+  - **`lib/log.cyr`:** a probe of all its entry points prints the same lines and levels with either sakshi, except
+    the escaped control byte.
+  - No caller outside sakshi used the two renamed private counters. agnosai and jantu only ever select the hook, so
+    `sakshi_clear_emit_hook` still returns them to stderr.
+  - The private names on the roadmap's list are unchanged.
+- **Version.** `VERSION` is 2.7.0, `cyrius.cyml` reads it (`${file:VERSION}`), `dist/sakshi.cyr` says v2.7.0, and
+  this heading is dated. release.yml's checks pass against the tree: VERSION matches the tag, the heading is dated,
+  and the notes are non-empty.
+- **Bench baseline:** `build/bench.csv` (21 rows), and CI's bench artifact.
+
 ## [2.6.2] - 2026-12-07
 
 ### Changed — CI

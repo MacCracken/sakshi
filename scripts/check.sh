@@ -45,15 +45,16 @@ ALL_GATES="$DEFAULT_GATES bench aarch64 qemu64 win cx"
 # the-file), so this budget bounds file size too.
 SMOKE_BSS_BUDGET=16384
 
-# sakshi.tcyr runs at least this many rows on each run lane: 2.6.1's counts. A
-# unit fenced off a target prints "0 passed, 0 failed" and passes suite(), so
-# without a floor a fence that swallowed the suite on one target would pass
-# there. Until 2.6.2 only cx had one (226, 2.6.0's count). Lower a floor
-# deliberately, with the reason in the CHANGELOG, when a release removes rows.
-ROWS_AARCH64=371
-ROWS_QEMU64=354
-ROWS_WIN=309
-ROWS_CX=294
+# sakshi.tcyr runs at least this many rows on each run lane: 2.7.0's counts
+# (2.6.2 held them to 2.6.1's: 371, 354, 309, 294). A unit fenced off a target
+# prints "0 passed, 0 failed" and passes suite(), so without a floor a fence
+# that swallowed the suite on one target would pass there. Until 2.6.2 only cx
+# had one (226, 2.6.0's count). Lower a floor deliberately, with the reason in
+# the CHANGELOG, when a release removes rows.
+ROWS_AARCH64=453
+ROWS_QEMU64=436
+ROWS_WIN=383
+ROWS_CX=368
 
 # The syscalls src/ may make, by their _SK_SYS_ names. A new syscall in a
 # logging library is a security-relevant change (CLAUDE.md, work loop step 5),

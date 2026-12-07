@@ -44,6 +44,14 @@ assert_eq(sakshi_err_context(err2), 0xDEAD, "ctx val");
 test_group("error predicates");
 assert(sakshi_is_ok(ERR_OK) == 1, "is_ok zero");
 assert(sakshi_is_err(err) == 1, "is_err packed");
+# `: bool` since 2.7.0: a bool reads as the integer 0 or 1, so integer callers
+# see the same words as before.
+assert_eq(sakshi_is_err(ERR_OK), 0, "is_err(0) reads as 0");
+assert_eq(sakshi_is_ok(err), 0, "is_ok(packed) reads as 0");
+var ok_b: bool = sakshi_is_ok(ERR_OK);
+assert(ok_b, "is_ok assigns to a bool");
+assert(!sakshi_is_err(ERR_OK), "and negates as one");
+assert_eq(sakshi_is_err(0 - 1), 1, "a negative packed value is an error");
 
 # ================================================================
 # Trace
@@ -183,38 +191,142 @@ assert_eq(ohdr_len, 4084, "header msg_len clamped to 4084");
 assert_eq(oconsumed, 4096, "consumed = 12 header + 4084 payload");
 
 # ================================================================
-# Wrapped ring: decode rejects a mid-event window (2.5.0)
+# Wrapped ring: reads start on the oldest whole event (2.7.0)
 # ================================================================
-test_group("wrapped ring does not decode payload as a header");
+test_group("a wrapped ring reads from its oldest whole event");
 
-# Once the ring wraps, sakshi_ring_read_raw returns a window starting MID-EVENT,
-# so the first 12 bytes are message payload — caller data — not a header. The
-# decoder used to parse them anyway. No test covered a wrapped ring at all: the
-# groups above write ~60 bytes and never reach 4096.
+# Until 2.7.0 a wrapped ring's window was its last 4096 bytes, which started
+# inside an event: decoding from offset 0 was refused (this group asserted it
+# since 2.5.0), and a window that started in a run of NUL bytes decoded as
+# fabricated records. The writer now advances a tail past every event it
+# overwrites, so the window starts on one.
 sakshi_ring_clear();
 sakshi_set_output(SK_OUT_BUFFER);
 var filler: u8[200];
 for (var fi = 0; fi < 200; fi = fi + 1) { store8(&filler + fi, 90); }
-# 40 x (12 + 200) = 8480 bytes: wraps the 4096-byte ring twice over.
+# 40 x (12 + 200) = 8480 bytes: wraps the 4096-byte ring twice over. 19 events
+# of 212 bytes (4028) fit; a 20th would need 4240.
 for (var ei = 0; ei < 40; ei = ei + 1) { sakshi_info(&filler, 200); }
 sakshi_set_output(SK_OUT_STDERR);
-assert_gt(sakshi_ring_len(), 4095, "ring is full after wrapping");
+assert_eq(sakshi_ring_len(), 19 * 212, "the ring holds 19 whole events");
+assert_eq(sakshi_ring_event_count(), 40, "of the 40 written");
 
 var wraw: u8[4096];
 var wn = sakshi_ring_read_raw(&wraw, 4096);
-assert_eq(wn, 4096, "wrapped read returns a full window");
-
-# The window starts mid-event, so byte 8 is payload (90 = 'Z'), not a real
-# level. The decoder must refuse rather than emit a line built from log bytes.
+assert_eq(wn, 19 * 212, "a full read returns those 19, not 4096 bytes");
+assert_eq(load8(&wraw + 8), SK_INFO, "byte 8 is the oldest event's level");
+assert_eq(load16(&wraw + 10), 200, "and bytes 10-11 its length");
 var wtext: u8[512];
 var wtext_len = 0;
-var wconsumed = sakshi_ring_decode_event(&wraw, wn, &wtext, 512, &wtext_len);
-assert_eq(load8(&wraw + 8), 90, "byte 8 of a wrapped window is payload, not a level");
-assert_eq(wconsumed, 0, "decoder rejects a mid-event window");
-assert_eq(wtext_len, 0, "rejected decode yields no text");
-# NOTE: this particular window is rejected by the pre-existing msg_len > 4084
-# guard (bytes 10-11 are 0x5A5A = 23130), not by the level check. The level
-# check earns its keep on the harder shape below, where msg_len IS plausible.
+var wat = 0;
+var wevents = 0;
+while (wat < wn) {
+    var wc = sakshi_ring_decode_event(&wraw + wat, wn - wat, &wtext, 512, &wtext_len);
+    if (wc == 0) { break; }
+    wevents = wevents + 1;
+    wat = wat + wc;
+}
+assert_eq(wevents, 19, "all 19 decode, from offset 0");
+assert_eq(wat, wn, "to the window's end");
+# A window that does start mid-event (the atomic ring's after a wrap, or any
+# bytes but a reader's) is still refused: here byte 8 is payload, 90 = 'Z'.
+var wconsumed = sakshi_ring_decode_event(&wraw + 100, wn - 100, &wtext, 512, &wtext_len);
+assert_eq(wconsumed, 0, "the decoder refuses a mid-event window");
+assert_eq(wtext_len, 0, "and yields no text");
+
+# Events of varied sizes, in sequence, wrapping many times: after every write
+# the window decodes whole, ends at the newest event, and holds exactly the
+# newest events that fit. Message k is k % 97 bytes of 'a' + k % 26, its first
+# byte replaced by k & 0xFF, and NUL runs in the longer ones, the shape that
+# used to decode as fabricated records.
+var vr_msg: u8[128];
+var vr_raw: u8[4096];
+var vr_text: u8[256];
+fn _vr_bad(): i64 {
+    var bad = 0;
+    sakshi_ring_clear();
+    var k = 0;
+    var sizes: u8[512];
+    while (k < 500) {
+        var len = 1 + k % 97;
+        var i = 0;
+        while (i < len) {
+            var c = 97 + k % 26;
+            if (len > 20 && i % 13 < 5) { c = 0; }
+            store8(&vr_msg + i, c);
+            i = i + 1;
+        }
+        store8(&vr_msg, k & 0xFF);
+        sakshi_set_output(SK_OUT_BUFFER);
+        sakshi_info(&vr_msg, len);
+        sakshi_set_output(SK_OUT_STDERR);
+        store8(&sizes + k, len);
+        # The newest events that fit in 4096 bytes, counted back from k.
+        var want_bytes = 0;
+        var want_n = 0;
+        var b = k;
+        while (b >= 0 && want_bytes + 12 + load8(&sizes + b) <= 4096) {
+            want_bytes = want_bytes + 12 + load8(&sizes + b);
+            want_n = want_n + 1;
+            b = b - 1;
+        }
+        var n = sakshi_ring_read_raw(&vr_raw, 4096);
+        if (n != want_bytes) { bad = bad + 1; }
+        if (sakshi_ring_len() != n) { bad = bad + 1; }
+        var at = 0;
+        var got_n = 0;
+        var tl: i64 = 0;
+        var last_first = 0 - 1;
+        while (at < n) {
+            var c2 = sakshi_ring_decode_event(&vr_raw + at, n - at, &vr_text, 256, &tl);
+            if (c2 == 0) { bad = bad + 1; break; }
+            last_first = load8(&vr_raw + at + 12);
+            got_n = got_n + 1;
+            at = at + c2;
+        }
+        if (got_n != want_n) { bad = bad + 1; }
+        if (last_first != (k & 0xFF)) { bad = bad + 1; }
+        k = k + 1;
+    }
+    sakshi_ring_clear();
+    return bad;
+}
+assert_eq(_vr_bad(), 0, "500 events of 13-109 bytes: every read decodes whole and ends at the newest");
+
+# An evicted event whose msg_len straddles the ring's end (bytes 4095 and 0):
+# A is 12 + 4073 = 4085 bytes, so B's header starts at 4085 and its msg_len
+# field at 4095. B's 300 (0x012C) has two nonzero bytes, so each one counts.
+# Writing B evicts A; writing C (12 + 3800) must then read B's length across
+# the end to evict B, and leave C alone in the ring.
+var st_big: u8[4096];
+for (var sti = 0; sti < 4096; sti = sti + 1) { store8(&st_big + sti, 66); }
+sakshi_ring_clear();
+_sk_write_ring_event(1, SK_INFO, 0, &st_big, 4073);
+_sk_write_ring_event(2, SK_INFO, 0, &st_big, 300);
+assert_eq(sakshi_ring_len(), 312, "B evicted A");
+_sk_write_ring_event(3, SK_INFO, 0, &st_big, 3800);
+assert_eq(sakshi_ring_len(), 3812, "C evicted B, its length read across the ring's end");
+var st_n = sakshi_ring_read_raw(&wraw, 4096);
+var st_tl: i64 = 0;
+assert_eq(sakshi_ring_decode_event(&wraw, st_n, &wtext, 512, &st_tl), 3812, "and C decodes whole");
+assert_eq(load64(&wraw), 3, "it is C");
+
+# A max_len smaller than the ring's contents reads the newest events that fit.
+sakshi_ring_clear();
+sakshi_set_output(SK_OUT_BUFFER);
+sakshi_info("first", 5);
+sakshi_info("second", 6);
+sakshi_info("third!", 6);
+sakshi_set_output(SK_OUT_STDERR);
+assert_eq(sakshi_ring_read_raw(&wraw, 4096), 17 + 18 + 18, "all three: 53 bytes");
+assert_eq(sakshi_ring_read_raw(&wraw, 52), 36, "52 leaves out the oldest");
+assert_eq(memeq(&wraw + 12, "second", 6), 1, "and starts on the second");
+assert_eq(sakshi_ring_read_raw(&wraw, 18), 18, "18 reads the newest alone");
+assert_eq(sakshi_ring_read_raw(&wraw, 17), 0, "17 reads nothing");
+assert_eq(sakshi_ring_read_raw(&wraw, 0 - 5), 0, "nor does a negative max_len");
+sakshi_ring_clear();
+assert_eq(sakshi_ring_len(), 0, "a clear empties it");
+assert_eq(sakshi_ring_read_raw(&wraw, 4096), 0, "and a read after it reads nothing");
 
 test_group("decode rejects a plausible-looking header with an impossible level");
 
@@ -537,15 +649,21 @@ fn _cv_decode_bad(): i64 {
 }
 assert_eq(_cv_decode_bad(), 0, "sakshi_ring_decode_event, dst_cap 0-39");
 
-# The raw readers copy at most max_len bytes, whatever the ring holds.
+# The raw readers copy at most max_len bytes, whatever the ring holds. The plain
+# ring reads whole events only (2.7.0): a max_len below its newest event (24
+# bytes, "canary event" and its header) reads nothing; 24 reads that event.
 sakshi_output_buffer();
 sakshi_info("canary event", 12);
 sakshi_output_atomic_ring();
 sakshi_info("canary event", 12);
 sakshi_set_output(SK_OUT_STDERR);
 _cv_fill(64);
-assert_eq(sakshi_ring_read_raw(&cv_area + 32, 10), 10, "ring read_raw stops at max_len");
-assert_eq(_cv_intact(0, 32) + _cv_intact(42, 64), 2, "and writes those 10 bytes only");
+assert_eq(sakshi_ring_read_raw(&cv_area + 32, 10), 0, "ring read_raw reads no part of an event");
+assert_eq(_cv_intact(0, 64), 1, "and writes nothing");
+_cv_fill(96);
+assert_eq(sakshi_ring_read_raw(&cv_area + 32, 30), 24, "a max_len of 30 reads the newest event, 24 bytes");
+assert_eq(_cv_intact(0, 32) + _cv_intact(56, 96), 2, "and writes those 24 bytes only");
+assert_eq(load16(&cv_area + 32 + 10), 12, "starting on its header");
 _cv_fill(64);
 assert_eq(sakshi_aring_read_raw(&cv_area + 32, 10), 10, "atomic ring read_raw stops at max_len");
 assert_eq(_cv_intact(0, 32) + _cv_intact(42, 64), 2, "and writes those 10 bytes only");
@@ -667,7 +785,7 @@ test_group("atomic ring guard does not false-positive on a single producer");
 # against the wrong quantity): either would start silently discarding events on
 # the single-producer path every existing consumer uses.
 sakshi_aring_clear();
-var drops_before = _sk_aring_dropped_count();
+var drops_before = sakshi_aring_dropped_count();
 sakshi_set_output(SK_OUT_ATOMIC_RING);
 var apayload: u8[200];
 for (var ai = 0; ai < 200; ai = ai + 1) { store8(&apayload + ai, 88); }
@@ -675,7 +793,7 @@ for (var ai = 0; ai < 200; ai = ai + 1) { store8(&apayload + ai, 88); }
 for (var aj = 0; aj < 60; aj = aj + 1) { sakshi_info(&apayload, 200); }
 sakshi_set_output(SK_OUT_STDERR);
 
-assert_eq(_sk_aring_dropped_count() - drops_before, 0, "single producer drops nothing across 3 laps");
+assert_eq(sakshi_aring_dropped_count() - drops_before, 0, "single producer drops nothing across 3 laps");
 assert_eq(sakshi_aring_event_count(), 60, "all 60 events counted");
 assert_eq(sakshi_aring_len(), 4096, "cursor saturates at ring capacity");
 
@@ -825,6 +943,282 @@ sakshi_output_file_close();
 #endif
 
 # ================================================================
+# Control bytes are escaped on the text targets (2.7.0)
+# ================================================================
+test_group("text targets escape control bytes (CWE-117, SK-2026-12-03)");
+
+# Until 2.7.0 a logged string's bytes reached stderr, the file and the ring
+# decoder as they were: "ok\n[0] [FATAL] forged" wrote two lines, and under
+# journald a NUL or LF followed by "<N>" forged a record at any priority.
+
+# The scan against a byte-at-a-time answer: every byte value at every position
+# of a message of one clean filler, including the bytes either side of the two
+# ranges (0x20, 0x7E, 0x80) and UTF-8 bytes. Lengths 7 (bytes only), 8 (one
+# word), 13 (a word, then the overlapping tail word) and 16 (two words). The
+# line grows by the escape's extra bytes exactly when the byte needs one.
+var cw_msg: u8[16];
+var cw_out: u8[80];
+var cw_ep: u8[16];
+fn _cw_bad(): i64 {
+    var bad = 0;
+    var fills: u8[8];
+    store8(&fills, 0x41); store8(&fills + 1, 0x20); store8(&fills + 2, 0x7E); store8(&fills + 3, 0x80);
+    store8(&fills + 4, 0x9F); store8(&fills + 5, 0xA0); store8(&fills + 6, 0xE9); store8(&fills + 7, 0xFF);
+    var lens: u8[4];
+    store8(&lens, 7); store8(&lens + 1, 8); store8(&lens + 2, 13); store8(&lens + 3, 16);
+    var fi = 0;
+    while (fi < 8) {
+        var li = 0;
+        while (li < 4) {
+            var len = load8(&lens + li);
+            var p = 0;
+            while (p < len) {
+                var v = 0;
+                while (v < 256) {
+                    var k = 0;
+                    while (k < len) { store8(&cw_msg + k, load8(&fills + fi)); k = k + 1; }
+                    store8(&cw_msg + p, v);
+                    var want = len;
+                    if (v < 32 || v == 127) {
+                        want = len + 3;
+                        if (v == 9 || v == 10 || v == 13) { want = len + 1; }
+                    }
+                    if (_sk_buf_write_text(&cw_out, 0, 80, &cw_msg, len, &cw_ep) != want) { bad = bad + 1; }
+                    v = v + 1;
+                }
+                p = p + 1;
+            }
+            li = li + 1;
+        }
+        fi = fi + 1;
+    }
+    return bad;
+}
+assert_eq(_cw_bad(), 0, "the scan escapes exactly the bytes < 0x20 and 0x7F, at every position and length");
+
+# One byte c between "a" and "b": the line holds want (wlen bytes) for it.
+var es_msg: u8[8];
+var es_buf: u8[64];
+fn _es_one(c, want, wlen): i64 {
+    store8(&es_msg, 97);
+    store8(&es_msg + 1, c);
+    store8(&es_msg + 2, 98);
+    var n = _sk_fmt_line(&es_buf, 64, 12345, "INFO", 4, &es_msg, 3);
+    if (n != 15 + 1 + wlen + 1 + 1) { return 0; }
+    if (load8(&es_buf + 15) != 97) { return 0; }
+    if (memeq(&es_buf + 16, want, wlen) == 0) { return 0; }
+    if (load8(&es_buf + 16 + wlen) != 98) { return 0; }
+    if (load8(&es_buf + 17 + wlen) != 10) { return 0; }
+    return 1;
+}
+assert_eq(_es_one(10, "\\n", 2), 1, "LF is written \\n");
+assert_eq(_es_one(13, "\\r", 2), 1, "CR is written \\r");
+assert_eq(_es_one(9, "\\t", 2), 1, "TAB is written \\t");
+assert_eq(_es_one(0, "\\x00", 4), 1, "NUL is written \\x00");
+assert_eq(_es_one(27, "\\x1b", 4), 1, "ESC is written \\x1b");
+assert_eq(_es_one(11, "\\x0b", 4), 1, "VT is written \\x0b");
+assert_eq(_es_one(31, "\\x1f", 4), 1, "0x1F is written \\x1f");
+assert_eq(_es_one(127, "\\x7f", 4), 1, "DEL is written \\x7f");
+assert_eq(_es_one(32, " ", 1), 1, "a space is not escaped");
+assert_eq(_es_one(126, "~", 1), 1, "nor ~");
+assert_eq(_es_one(92, "\\", 1), 1, "nor a backslash");
+var es_hi: u8[2];
+store8(&es_hi, 0x80);
+assert_eq(_es_one(0x80, &es_hi, 1), 1, "nor a byte >= 0x80");
+var es_all = 0;
+var es_c = 0;
+while (es_c < 32) {
+    var es_w = 4;
+    if (es_c == 9 || es_c == 10 || es_c == 13) { es_w = 2; }
+    store8(&es_msg, 97);
+    store8(&es_msg + 1, es_c);
+    store8(&es_msg + 2, 98);
+    var es_n = _sk_fmt_line(&es_buf, 64, 12345, "INFO", 4, &es_msg, 3);
+    if (es_n == 15 + 1 + es_w + 1 + 1 && load8(&es_buf + 16) == 92) { es_all = es_all + 1; }
+    es_c = es_c + 1;
+}
+assert_eq(es_all, 32, "every C0 byte is escaped");
+
+# The forged line stays inside its own.
+var fg_msg: u8[32];
+_sk_memcpy(&fg_msg, "ok_[0] [FATAL] forged", 21);
+store8(&fg_msg + 2, 10);
+var fg_buf: u8[64];
+var fg_n = _sk_fmt_line(&fg_buf, 64, 12345, "INFO", 4, &fg_msg, 21);
+var fg_lf = 0;
+var fg_i = 0;
+while (fg_i < fg_n) {
+    if (load8(&fg_buf + fg_i) == 10) { fg_lf = fg_lf + 1; }
+    fg_i = fg_i + 1;
+}
+assert_eq(fg_lf, 1, "a message holding \\n[0] [FATAL] ... is one line");
+assert_eq(memeq(&fg_buf + 15, "ok\\n[0] [FATAL] forged\n", 23), 1, "with the LF written as \\n");
+assert_eq(fg_n, 15 + 22 + 1, "15 + the escaped message + the newline");
+
+# Span names are escaped the same way.
+var sn_buf: u8[64];
+var sn_n = _sk_fmt_span(&sn_buf, 64, 12345, "ENTER", 5, &fg_msg, 3, 0);
+assert_eq(memeq(&sn_buf + 16, "ok\\n\n", 5), 1, "a span name's LF is written \\n");
+sn_n = _sk_fmt_span(&sn_buf, 64, 12345, "EXIT", 4, &fg_msg, 3, 777);
+assert_eq(memeq(&sn_buf + 15, "ok\\n (777ns)\n", 13), 1, "on EXIT too, before its duration");
+
+# Every cut of messages that mix escapes and text, through the three line
+# shapes (kind 0 a message, 1 ENTER, 2 EXIT with 777 ns), at caps 0-259:
+#   - a line is the full escaped length plus its newline, or exactly cap;
+#   - it ends in a newline, and a cut one in "...\n";
+#   - no raw control byte but that newline;
+#   - every backslash starts a whole escape (the messages hold none of their
+#     own), so a cut never leaves "\x1" or a lone "\";
+#   - nothing is written at or past cap.
+var ep_msg: u8[320];
+var ep_buf: u8[300];
+fn _ep_fill(len): i64 {
+    var full = 0;
+    var i = 0;
+    while (i < len) {
+        var c = 97 + i % 26;
+        var w = 1;
+        if (i % 5 == 2) {
+            var k = (i / 5) % 7;
+            if (k == 0) { c = 10; w = 2; }
+            if (k == 1) { c = 0; w = 4; }
+            if (k == 2) { c = 27; w = 4; }
+            if (k == 3) { c = 13; w = 2; }
+            if (k == 4) { c = 9; w = 2; }
+            if (k == 5) { c = 127; w = 4; }
+            if (k == 6) { c = 1; w = 4; }
+        }
+        store8(&ep_msg + i, c);
+        full = full + w;
+        i = i + 1;
+    }
+    return full;
+}
+fn _ep_hex(c): i64 {
+    if (c >= 48 && c <= 57) { return 1; }
+    if (c >= 97 && c <= 102) { return 1; }
+    return 0;
+}
+fn _ep_bad(kind, len): i64 {
+    var bad = 0;
+    var esc_len = _ep_fill(len);
+    var full = 15 + esc_len;
+    if (kind == 1) { full = 16 + esc_len; }
+    if (kind == 2) { full = 15 + esc_len + 8; }
+    var cap = 0;
+    while (cap < 260) {
+        var z = 0;
+        while (z < 300) { store8(&ep_buf + z, 0xEE); z = z + 1; }
+        var n = 0;
+        if (kind == 0) { n = _sk_fmt_line(&ep_buf, cap, 12345, "INFO", 4, &ep_msg, len); }
+        if (kind == 1) { n = _sk_fmt_span(&ep_buf, cap, 12345, "ENTER", 5, &ep_msg, len, 0); }
+        if (kind == 2) { n = _sk_fmt_span(&ep_buf, cap, 12345, "EXIT", 4, &ep_msg, len, 777); }
+        var want = cap;
+        if (full < cap) { want = full + 1; }
+        if (n != want) { bad = bad + 1; }
+        if (n > 0 && load8(&ep_buf + n - 1) != 10) { bad = bad + 1; }
+        if (n == cap && full >= cap && cap >= 4) {
+            if (memeq(&ep_buf + cap - 4, "...", 3) == 0) { bad = bad + 1; }
+        }
+        z = cap;
+        while (z < cap + 8 && z < 300) {
+            if (load8(&ep_buf + z) != 0xEE) { bad = bad + 1; }
+            z = z + 1;
+        }
+        var i = 0;
+        while (i + 1 < n) {
+            var b = load8(&ep_buf + i);
+            if (b < 32 || b == 127) { bad = bad + 1; }
+            if (b == 92) {
+                var b1 = 0;
+                if (i + 2 < n) { b1 = load8(&ep_buf + i + 1); }
+                if (b1 == 110 || b1 == 114 || b1 == 116) { i = i + 1; }
+                if (b1 == 120) {
+                    if (i + 4 < n && _ep_hex(load8(&ep_buf + i + 2)) == 1 && _ep_hex(load8(&ep_buf + i + 3)) == 1) {
+                        i = i + 3;
+                    }
+                    if (load8(&ep_buf + i) == 92) { bad = bad + 1; }
+                }
+                if (b1 != 110 && b1 != 114 && b1 != 116 && b1 != 120) { bad = bad + 1; }
+            }
+            i = i + 1;
+        }
+        cap = cap + 1;
+    }
+    return bad;
+}
+var ep_lens: u8[10];
+store8(&ep_lens, 0); store8(&ep_lens + 1, 1); store8(&ep_lens + 2, 2); store8(&ep_lens + 3, 3);
+store8(&ep_lens + 4, 5); store8(&ep_lens + 5, 7); store8(&ep_lens + 6, 12); store8(&ep_lens + 7, 50);
+store8(&ep_lens + 8, 120); store8(&ep_lens + 9, 255);
+var ep_kind = 0;
+while (ep_kind < 3) {
+    var ep_bad_total = 0;
+    var ep_li = 0;
+    while (ep_li < 10) {
+        ep_bad_total = ep_bad_total + _ep_bad(ep_kind, load8(&ep_lens + ep_li));
+        ep_li = ep_li + 1;
+    }
+    if (ep_kind == 0) { assert_eq(ep_bad_total, 0, "message lines with escapes, every cap 0-259"); }
+    if (ep_kind == 1) { assert_eq(ep_bad_total, 0, "ENTER lines with escapes, every cap 0-259"); }
+    if (ep_kind == 2) { assert_eq(ep_bad_total, 0, "EXIT lines with escapes, every cap 0-259"); }
+    ep_kind = ep_kind + 1;
+}
+
+# A clean message is copied exactly as before 2.7.0.
+var cl_msg: u8[200];
+var cl_i = 0;
+while (cl_i < 200) { store8(&cl_msg + cl_i, 32 + cl_i % 95); cl_i = cl_i + 1; }
+var cl_buf: u8[256];
+var cl_n = _sk_fmt_line(&cl_buf, 256, 12345, "INFO", 4, &cl_msg, 200);
+assert_eq(cl_n, 216, "a clean 200-byte message: 15 + 200 + newline");
+assert_eq(memeq(&cl_buf + 15, &cl_msg, 200), 1, "copied byte for byte");
+
+# The ring keeps the bytes as they are; the decoder escapes them.
+sakshi_ring_clear();
+sakshi_output_buffer();
+var rd_msg: u8[16];
+store8(&rd_msg, 120);
+store8(&rd_msg + 1, 27);
+_sk_memcpy(&rd_msg + 2, "[2J", 3);
+store8(&rd_msg + 5, 10);
+store8(&rd_msg + 6, 121);
+sakshi_info(&rd_msg, 7);
+var rd_raw: u8[4096];
+var rd_n = sakshi_ring_read_raw(&rd_raw, 4096);
+var rd_text: u8[256];
+var rd_tl: i64 = 0;
+var rd_c1 = sakshi_ring_decode_event(&rd_raw, rd_n, &rd_text, 256, &rd_tl);
+assert_gt(rd_c1, 0, "the ring's metadata event decodes");
+var rd_c2 = sakshi_ring_decode_event(&rd_raw + rd_c1, rd_n - rd_c1, &rd_text, 256, &rd_tl);
+assert_eq(rd_c2, 12 + 7, "the event decodes");
+assert_eq(memeq(&rd_raw + rd_c1 + 12, &rd_msg, 7), 1, "the ring holds the message's bytes as they are");
+assert_gt(rd_tl, 14, "the decoded line has text");
+assert_eq(memeq(&rd_text + rd_tl - 12, "x\\x1b[2J\\ny\n", 12), 1, "the decoded line escapes ESC and LF");
+sakshi_ring_clear();
+sakshi_set_output(SK_OUT_STDERR);
+
+#ifdef CYRIUS_TARGET_LINUX
+# The file target end to end: one line per event, whatever the message holds.
+var cf_path: u8[64];
+_pp_path(&cf_path, "ctl", 3);
+sys_unlink(&cf_path);
+assert_gt(sakshi_output_file(&cf_path), 0, "a file target opens");
+sakshi_info(&fg_msg, 21);
+var cf_name: u8[8];
+_sk_memcpy(&cf_name, "s_n", 3);
+store8(&cf_name + 1, 13);
+sakshi_span_enter(&cf_name, 3);
+sakshi_span_exit();
+sakshi_output_file_close();
+assert_gt(_fb_read(&cf_path), 0, "the file reads back");
+assert_eq(_fb_lines(), 3, "3 well-formed lines: the forged one did not start a fourth");
+assert_eq(_fb_count("] [INFO] ok\\n[0] [FATAL] forged\n"), 1, "the message, its LF escaped");
+assert_eq(_fb_count("] [ENTER] s\\rn\n"), 1, "the span name, its CR escaped");
+sys_unlink(&cf_path);
+#endif
+
+# ================================================================
 # Level filtering
 # ================================================================
 test_group("level filtering");
@@ -840,7 +1234,7 @@ sakshi_set_level(SK_INFO);
 # Span overflow
 # ================================================================
 test_group("span overflow (16-deep)");
-assert_eq(_sk_spans_dropped_count(), 0, "no drops before overflow");
+assert_eq(sakshi_spans_dropped_count(), 0, "no drops before overflow");
 for (var si = 0; si < 16; si = si + 1) {
     sakshi_span_enter("fill", 4);
 }
@@ -855,12 +1249,12 @@ assert_eq(sakshi_span_depth(), 16, "depth at max");
 var over = sakshi_span_enter("overflow", 8);
 assert(over != 0, "17th enter reports the drop");
 assert_eq(sakshi_span_depth(), 16, "depth still 16");
-assert_eq(_sk_spans_dropped_count(), 1, "drop counted");
+assert_eq(sakshi_spans_dropped_count(), 1, "drop counted");
 
 # The counter is cumulative, and the warning is one-shot (not asserted here
 # beyond the count — the ring decoder below covers emission).
 sakshi_span_enter("overflow2", 9);
-assert_eq(_sk_spans_dropped_count(), 2, "drops accumulate");
+assert_eq(sakshi_spans_dropped_count(), 2, "drops accumulate");
 assert_eq(sakshi_span_depth(), 16, "depth still 16 after second drop");
 
 # unwind all
@@ -1200,18 +1594,31 @@ assert_eq(sakshi_err_code(emax), 0xFFFF, "max code");
 assert_eq(sakshi_err_category(emax), 0xFFFF, "max cat");
 assert_eq(sakshi_err_context(emax), 0xFFFFFFFF, "max ctx");
 
-test_group("error edge: out-of-range fields are masked");
+test_group("error edge: out-of-range code and category saturate (2.7.0)");
 
-# Nothing is range-checked: code and category keep their low 16 bits and the
-# context its low 32, read back unsigned (error.cyr's header). 0x1FFFF reads
-# back as 0xFFFF whether the field is masked or clamped, so these two rows
-# cannot tell which; the rows after them can, and pin the mask.
+# A code or category outside 0..0xFFFF is stored as 0xFFFF (SK-2026-12-19).
+# Until 2.7.0 each kept its low 16 bits: 0x10005 read back as ERR_TIMEOUT, and
+# 0x10000 with no category packed to 0, which sakshi_is_ok called success.
 var eover = sakshi_err_new(0x1FFFF, 0x1FFFF);
-assert_eq(sakshi_err_code(eover), 0xFFFF, "code masked");
-assert_eq(sakshi_err_category(eover), 0xFFFF, "cat masked");
-assert_eq(sakshi_err_code(sakshi_err_new(0x10005, ERR_CAT_IO)), ERR_TIMEOUT, "code 0x10005 reads back as ERR_TIMEOUT");
-assert_eq(sakshi_err_category(sakshi_err_new(ERR_OK, 0x10005)), ERR_CAT_RUNTIME, "category 0x10005 as ERR_CAT_RUNTIME");
-assert_eq(sakshi_err_new(0x10000, ERR_CAT_NONE), 0, "code 0x10000 with no category packs to 0, which reads as ok");
+assert_eq(sakshi_err_code(eover), 0xFFFF, "code 0x1FFFF -> 0xFFFF");
+assert_eq(sakshi_err_category(eover), 0xFFFF, "category 0x1FFFF -> 0xFFFF");
+assert_eq(sakshi_err_code(sakshi_err_new(0x10005, ERR_CAT_IO)), 0xFFFF, "code 0x10005 is not ERR_TIMEOUT");
+assert_eq(sakshi_err_category(sakshi_err_new(0x10005, ERR_CAT_IO)), ERR_CAT_IO, "and its category is kept");
+assert_eq(sakshi_err_category(sakshi_err_new(ERR_OK, 0x10005)), 0xFFFF, "category 0x10005 is not RUNTIME");
+var e10k = sakshi_err_new(0x10000, ERR_CAT_NONE);
+assert(e10k != 0, "code 0x10000 with no category no longer packs to 0");
+assert(sakshi_is_err(e10k) == 1, "so sakshi_is_err calls it an error");
+assert_eq(sakshi_err_code(sakshi_err_new(0 - 1, ERR_CAT_IO)), 0xFFFF, "code -1 -> 0xFFFF");
+assert(sakshi_err_new(0 - 65536, ERR_CAT_NONE) != 0, "code -65536 (low 16 bits 0) does not pack to 0");
+assert_eq(sakshi_err_category(sakshi_err_new(ERR_INVALID, 0 - 3)), 0xFFFF, "category -3 -> 0xFFFF");
+assert_eq(sakshi_err_code(sakshi_err_new(0xFFFF, ERR_CAT_IO)), 0xFFFF, "0xFFFF itself is in range");
+assert_eq(sakshi_err_code(sakshi_err_new(0, ERR_CAT_IO)), 0, "0 is in range");
+var ectx_sat = sakshi_err_with_ctx(0x10000, 0x10007, 0x1234);
+assert_eq(sakshi_err_code(ectx_sat), 0xFFFF, "with_ctx saturates the code");
+assert_eq(sakshi_err_category(ectx_sat), 0xFFFF, "and the category");
+assert_eq(sakshi_err_context(ectx_sat), 0x1234, "and leaves the context intact");
+var ectx_wide = sakshi_err_with_ctx(1, 1, 0x1FFFFFFFF);
+assert_eq(sakshi_err_context(ectx_wide), 0xFFFFFFFF, "the context keeps its low 32 bits");
 var enctx = sakshi_err_with_ctx(ERR_NOT_FOUND, ERR_CAT_SYSCALL, 0 - 2);
 assert_eq(sakshi_err_context(enctx), 0xFFFFFFFE, "a context of -2 reads back as 0xFFFFFFFE");
 assert(enctx < 0, "and makes the packed value negative");
@@ -1261,6 +1668,51 @@ assert_eq(sakshi_set_emit_hook(0), 0 - 3, "set_emit_hook(0) reports that no hook
 assert_eq(_sk_output_target, SK_OUT_HOOK, "the switch is honoured, as set_output's is");
 assert_eq(sakshi_set_emit_hook(&_sk_test_hook), 0, "a real hook returns 0");
 sakshi_clear_emit_hook();
+
+# ================================================================
+# Closing a target that is not the active one (2.7.0)
+# ================================================================
+test_group("closing a target that is not active keeps the active one");
+
+# Until 2.7.0 each close selected stderr whatever was active: closing the log
+# file while the ring was active sent every later event to stderr.
+sakshi_output_buffer();
+sakshi_output_file_close();
+assert_eq(_sk_output_target, SK_OUT_BUFFER, "closing the file keeps the ring");
+sakshi_output_udp_close();
+assert_eq(_sk_output_target, SK_OUT_BUFFER, "closing UDP keeps the ring");
+sakshi_set_emit_hook(&_sk_test_hook);
+sakshi_output_buffer();
+sakshi_clear_emit_hook();
+assert_eq(_sk_output_target, SK_OUT_BUFFER, "clearing the hook keeps the ring");
+assert_eq(_sk_emit_hook, 0, "and still uninstalls it");
+var ct_before = hk_count;
+sakshi_info("to the ring", 11);
+assert_eq(hk_count, ct_before, "an event after the clear does not reach the hook");
+sakshi_set_output(SK_OUT_ATOMIC_RING);
+sakshi_output_file_close();
+sakshi_output_udp_close();
+sakshi_clear_emit_hook();
+assert_eq(_sk_output_target, SK_OUT_ATOMIC_RING, "the atomic ring is kept too");
+# Closing the active target still reverts to stderr.
+sakshi_set_emit_hook(&_sk_test_hook);
+sakshi_clear_emit_hook();
+assert_eq(_sk_output_target, SK_OUT_STDERR, "clearing the active hook reverts to stderr");
+sakshi_set_output(SK_OUT_FILE);
+sakshi_output_file_close();
+assert_eq(_sk_output_target, SK_OUT_STDERR, "closing the active file target reverts to stderr");
+sakshi_set_output(SK_OUT_UDP);
+sakshi_output_udp_close();
+assert_eq(_sk_output_target, SK_OUT_STDERR, "closing the active UDP target reverts to stderr");
+#ifdef CYRIUS_TARGET_LINUX
+var ct_fd = sakshi_output_file("/dev/null");
+assert_gt(ct_fd, 2, "a file target opens");
+sakshi_output_buffer();
+sakshi_output_file_close();
+assert_eq(_sk_file_fd, 0 - 1, "closing it while the ring is active closes the fd");
+assert_eq(_sk_output_target, SK_OUT_BUFFER, "and keeps the ring");
+#endif
+sakshi_set_output(SK_OUT_STDERR);
 
 # ================================================================
 # A hook's own events (2.6.1)

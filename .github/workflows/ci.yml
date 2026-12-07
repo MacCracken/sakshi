@@ -455,9 +455,9 @@ jobs:
         # skipped a new file), same rules as the qemu-aarch64 step.
         # sakshi.tcyr fences its three cycle-counter groups off cx and runs a cx
         # clock group and the UDP refusal instead: 149 rows in 2.5.9, 226 in
-        # 2.6.0, 294 in 2.6.1, the floor scripts/check.sh holds it to (ROWS_CX),
-        # so a fence that swallows the suite cannot pass. clock_init.tcyr takes
-        # its reference-clock branch on cx.
+        # 2.6.0, 294 in 2.6.1, 368 in 2.7.0, the floor scripts/check.sh holds it
+        # to (ROWS_CX), so a fence that swallows the suite cannot pass.
+        # clock_init.tcyr takes its reference-clock branch on cx.
         run: sh scripts/check.sh cx
 
   security:

@@ -3,11 +3,14 @@
 # Context: source location hash, span depth, or caller-defined value.
 # Zero allocation. Single OR + shift to create, single AND + shift to extract.
 #
-# Nothing is range-checked: each field keeps the low bits of its argument (code
-# and category modulo 65536, context modulo 2^32). A code of 65536 or more
-# therefore wraps: 0x10005 reads back as ERR_TIMEOUT, and 0x10000 with
-# ERR_CAT_NONE and no context packs to 0, which sakshi_is_ok calls success. Map
-# a foreign code into 0..0xFFFF before packing it.
+# Out-of-range fields (2.7.0): a code or category outside 0..0xFFFF, negative
+# included, is stored as 0xFFFF. Until 2.7.0 each kept its low 16 bits, so
+# 0x10005 read back as ERR_TIMEOUT and 0x10000 with ERR_CAT_NONE packed to 0,
+# which sakshi_is_ok calls success (SK-2026-12-19). Now no out-of-range value
+# packs to 0, and none reads back as another in-range code. 0xFFFF is also a
+# valid value, so map a foreign code (a negative errno, say) into 0..0xFFFE
+# before packing it if you need it back exactly. The context is a 32-bit field
+# and keeps its low 32 bits, read back unsigned (see sakshi_err_with_ctx).
 
 # Error categories
 enum ErrCat {
@@ -34,9 +37,14 @@ enum ErrCode {
     ERR_BUSY        = 7;
 }
 
-# Pack an error code + category into a single i64 (context = 0)
+# Pack an error code + category into a single i64 (context = 0). A field outside
+# 0..0xFFFF is stored as 0xFFFF (see above).
 fn sakshi_err_new(code, category): i64 {
-    return ((category & 0xFFFF) << 16) | (code & 0xFFFF);
+    # (v & 0xFFFF) == v holds exactly for 0..0xFFFF: a negative v has its high
+    # bits set.
+    if ((code & 0xFFFF) != code) { code = 0xFFFF; }
+    if ((category & 0xFFFF) != category) { category = 0xFFFF; }
+    return (category << 16) | code;
 }
 
 # Pack an error code + category + context into a single i64
@@ -45,8 +53,11 @@ fn sakshi_err_new(code, category): i64 {
 # comes back as 0xFFFFFFFE. A context of 0x80000000 or more makes the packed
 # value negative: test it with sakshi_is_err / sakshi_is_ok, never with a sign
 # compare.
+# A code or category outside 0..0xFFFF is stored as 0xFFFF, as in sakshi_err_new.
 fn sakshi_err_with_ctx(code, category, context): i64 {
-    return ((context & 0xFFFFFFFF) << 32) | ((category & 0xFFFF) << 16) | (code & 0xFFFF);
+    if ((code & 0xFFFF) != code) { code = 0xFFFF; }
+    if ((category & 0xFFFF) != category) { category = 0xFFFF; }
+    return ((context & 0xFFFFFFFF) << 32) | (category << 16) | code;
 }
 
 # Extract the error code (bits 0-15)
@@ -64,16 +75,15 @@ fn sakshi_err_context(err): i64 {
     return (err >> 32) & 0xFFFFFFFF;
 }
 
-# Check if a value is an error (non-zero)
-fn sakshi_is_err(err): i64 {
-    if (err != 0) { return 1; }
-    return 0;
+# Check if a value is an error (non-zero). `: bool` since 2.7.0 (was `: i64`
+# answering 1 / 0, the same word, so integer callers are unaffected).
+fn sakshi_is_err(err): bool {
+    return err != 0;
 }
 
-# Check if a value is ok (zero)
-fn sakshi_is_ok(err): i64 {
-    if (err == 0) { return 1; }
-    return 0;
+# Check if a value is ok (zero). `: bool` since 2.7.0, as sakshi_is_err.
+fn sakshi_is_ok(err): bool {
+    return err == 0;
 }
 
 # Create an error with the current span depth as context.
