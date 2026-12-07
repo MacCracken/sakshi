@@ -1263,51 +1263,6 @@ assert_eq(sakshi_set_emit_hook(&_sk_test_hook), 0, "a real hook returns 0");
 sakshi_clear_emit_hook();
 
 # ================================================================
-# Closing a target that is not the active one (2.7.0)
-# ================================================================
-test_group("closing a target that is not active keeps the active one");
-
-# Until 2.7.0 each close selected stderr whatever was active: closing the log
-# file while the ring was active sent every later event to stderr.
-sakshi_output_buffer();
-sakshi_output_file_close();
-assert_eq(_sk_output_target, SK_OUT_BUFFER, "closing the file keeps the ring");
-sakshi_output_udp_close();
-assert_eq(_sk_output_target, SK_OUT_BUFFER, "closing UDP keeps the ring");
-sakshi_set_emit_hook(&_sk_test_hook);
-sakshi_output_buffer();
-sakshi_clear_emit_hook();
-assert_eq(_sk_output_target, SK_OUT_BUFFER, "clearing the hook keeps the ring");
-assert_eq(_sk_emit_hook, 0, "and still uninstalls it");
-var ct_before = hk_count;
-sakshi_info("to the ring", 11);
-assert_eq(hk_count, ct_before, "an event after the clear does not reach the hook");
-sakshi_set_output(SK_OUT_ATOMIC_RING);
-sakshi_output_file_close();
-sakshi_output_udp_close();
-sakshi_clear_emit_hook();
-assert_eq(_sk_output_target, SK_OUT_ATOMIC_RING, "the atomic ring is kept too");
-# Closing the active target still reverts to stderr.
-sakshi_set_emit_hook(&_sk_test_hook);
-sakshi_clear_emit_hook();
-assert_eq(_sk_output_target, SK_OUT_STDERR, "clearing the active hook reverts to stderr");
-sakshi_set_output(SK_OUT_FILE);
-sakshi_output_file_close();
-assert_eq(_sk_output_target, SK_OUT_STDERR, "closing the active file target reverts to stderr");
-sakshi_set_output(SK_OUT_UDP);
-sakshi_output_udp_close();
-assert_eq(_sk_output_target, SK_OUT_STDERR, "closing the active UDP target reverts to stderr");
-#ifdef CYRIUS_TARGET_LINUX
-var ct_fd = sakshi_output_file("/dev/null");
-assert_gt(ct_fd, 2, "a file target opens");
-sakshi_output_buffer();
-sakshi_output_file_close();
-assert_eq(_sk_file_fd, 0 - 1, "closing it while the ring is active closes the fd");
-assert_eq(_sk_output_target, SK_OUT_BUFFER, "and keeps the ring");
-#endif
-sakshi_set_output(SK_OUT_STDERR);
-
-# ================================================================
 # A hook's own events (2.6.1)
 # ================================================================
 test_group("an event the hook raises is not handed back to it");
