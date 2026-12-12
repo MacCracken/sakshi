@@ -1,0 +1,31 @@
+# Test: the invariant-TSC answer trusts CPUID leaf 0x80000007 only where the CPU answers it (2.7.1).
+#
+# _sk_cpuid_invariant_tsc read EDX bit 8 of leaf 0x80000007 without asking leaf 0x80000000 for the
+# highest extended leaf. A CPU, or a VM with an `xlevel` cap, that answers no leaf 0x80000007 returns
+# another leaf's data there, so bit 8 was a foreign bit: reproduced by cyrius's 6.7.19 simd lane under
+# `qemu-x86_64 -cpu max,vendor=GenuineIntel,level=1,xlevel=0x80000001` (it answered 1). The decision is
+# the pure _sk_invariant_tsc_rule(max_ext, edx), so the rows drive it over raw CPUID words; a test
+# cannot cap the CPU it runs on. cyrius issues/2026-12-11-sakshi-invariant-tsc-no-max-extended-leaf-check.md.
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+test_group("the rule over raw CPUID words");
+assert_eq(_sk_invariant_tsc_rule(0x80000008, 0x100), 1, "leaf 0x80000007 answered, bit 8 set: invariant");
+assert_eq(_sk_invariant_tsc_rule(0x80000007, 0x100), 1, "exactly the highest leaf: trusted");
+assert_eq(_sk_invariant_tsc_rule(0x80000008, 0xFEFF), 0, "leaf answered, bit 8 clear: not invariant");
+assert_eq(_sk_invariant_tsc_rule(0x80000006, 0x100), 0, "highest leaf 0x80000006: the bit is foreign");
+assert_eq(_sk_invariant_tsc_rule(0x80000001, 0xFFFFFFFF), 0, "an xlevel cap of 0x80000001: foreign");
+assert_eq(_sk_invariant_tsc_rule(0, 0x100), 0, "no extended leaves at all");
+
+test_group("the live probe");
+var live = _sk_cpuid_invariant_tsc();
+assert(live == 0 || live == 1, "the probe answers 0 or 1");
+#ifdef CYRIUS_ARCH_X86
+assert(_sk_cpuid_max_ext() >= 0x80000000 || live == 0, "a CPU with no extended leaves answers 0");
+#endif
+
+var r = assert_summary();

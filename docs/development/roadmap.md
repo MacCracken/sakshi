@@ -1,6 +1,6 @@
 # Sakshi Development Roadmap
 
-> **Current: v2.7.0** (pin: cyrius 6.7.18; the bundle needs cyrius ≥ 6.7.3, for `const` and,
+> **Current: v2.7.1** (pin: cyrius 6.7.18; the bundle needs cyrius ≥ 6.7.3, for `const` and,
 > since 2.7.0, `bool`). One portable source builds for Linux x86_64 and aarch64, Windows PE,
 > macOS (x86_64 and arm64), AGNOS and the cx bytecode target. CI runs every test file natively,
 > under qemu-aarch64, under wine (PE) and on cxvm, compiles them for AGNOS and both Mach-O

@@ -5,6 +5,26 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.1] - 2026-12-12
+
+### Fixed
+
+- **The invariant-TSC probe trusts CPUID leaf 0x80000007 only where the CPU answers it.**
+  `_sk_cpuid_invariant_tsc` read EDX bit 8 of leaf 0x80000007 without asking leaf 0x80000000 for the highest
+  extended leaf. On a CPU, or a VM with an `xlevel` cap, that answers no leaf 0x80000007, the read returns another
+  leaf's data, so the answer was a foreign bit: under `qemu-x86_64 -cpu max,vendor=GenuineIntel,level=1,
+  xlevel=0x80000001` it answered 1, and the clock trusted a TSC that may not be invariant. `_sk_cpuid_max_ext`
+  reads the highest extended leaf first, and the decision is the pure `_sk_invariant_tsc_rule(max_ext, edx)`: below
+  0x80000007 the answer is 0, and the clock takes its non-invariant path. Found by cyrius 6.7.19's simd lane
+  (cyrius `docs/development/issues/2026-12-11-sakshi-invariant-tsc-no-max-extended-leaf-check.md`).
+  Test: `tests/tcyr/invariant_tsc_max_leaf.tcyr` (8 rows: the rule over raw CPUID words — a capped highest leaf,
+  exactly 0x80000007, bit 8 clear, no extended leaves — and the live probe answering 0 or 1); the max-leaf check
+  removed turns it red. `tests/tcyr/clock_init.tcyr` unchanged (14 / 14).
+
+### Changed
+
+- Nothing else. The public API, the Requires block and the pin (cyrius 6.7.18) are unchanged.
+
 ## [2.7.0] - 2026-12-07
 
 ### Security

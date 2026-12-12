@@ -119,13 +119,20 @@ fn _sk_cpuid_max_ext(): i64 {
     return result;
 }
 
-# CPUID(0x80000007) EDX bit 8 — invariant TSC. Returns 1 if supported, 0 if not — 0 too when the
-# CPU answers no leaf 0x80000007 (a VM's `xlevel` cap): reading it there took another leaf's EDX bit 8,
-# a wrong invariant-TSC answer (cyrius issues/2026-12-11-sakshi-invariant-tsc-no-max-extended-leaf-check.md).
+# The invariant-TSC answer from the two CPUID words: EDX bit 8 of leaf 0x80000007, trusted only when
+# the CPU answers that leaf (`max_ext`, CPUID.80000000h:EAX, at least 0x80000007). A leaf above the
+# highest returns another leaf's data, so a VM with an `xlevel` cap read a foreign bit 8 (2.7.1;
+# cyrius issues/2026-12-11-sakshi-invariant-tsc-no-max-extended-leaf-check.md). Pure, for the rows.
+fn _sk_invariant_tsc_rule(max_ext, edx): i64 {
+    if (max_ext < 0x80000007) { return 0; }
+    return (edx >> 8) & 1;
+}
+
+# CPUID(0x80000007) EDX bit 8 — invariant TSC. Returns 1 if supported, 0 if not (and 0 when the CPU
+# answers no leaf 0x80000007: _sk_invariant_tsc_rule).
 fn _sk_cpuid_invariant_tsc(): i64 {
     var result: i64 = 0;
     #ifdef CYRIUS_ARCH_X86
-    if (_sk_cpuid_max_ext() < 0x80000007) { return 0; }
     asm {
         # Frame: [rbp-8]=result
         # cpuid clobbers rax/rbx/rcx/rdx. rbx is callee-saved in the SysV ABI;
@@ -135,12 +142,11 @@ fn _sk_cpuid_invariant_tsc(): i64 {
         0x53;                          # push rbx
         0x0F; 0xA2;                    # cpuid
         0x5B;                          # pop rbx
-        0x48; 0xC1; 0xEA; 0x08;        # shr rdx, 8
-        0x48; 0x83; 0xE2; 0x01;        # and rdx, 1
-        0x48; 0x89; 0x55; 0xF8;        # mov [rbp-8], rdx
+        0x48; 0x89; 0x55; 0xF8;        # mov [rbp-8], rdx  (raw EDX; the rule reads bit 8)
     }
+    return _sk_invariant_tsc_rule(_sk_cpuid_max_ext(), result);
     #endif
-    return result;
+    return 0;
 }
 
 # QueryPerformanceFrequency, read once by the Windows branch below: 0 = unread,
