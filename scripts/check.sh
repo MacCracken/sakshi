@@ -230,6 +230,13 @@ gate_smoke() {
         err "static data grew to $bss B (budget $SMOKE_BSS_BUDGET B; 2.5.10 cut it from 69,232 B)"
         exit 1
     fi
+    # The smoke opens no chrome trace, so DCE must drop the JSON writer: its
+    # only reference is the `&_sk_chrome_write` in a fn the smoke never calls
+    # (2.7.2; cyrius before 6.7.21 kept it, about 4 KB).
+    if grep -aq '"ph":"' build/sakshi-smoke; then
+        err "the DCE smoke carries the chrome trace's JSON writer, which it never uses"
+        exit 1
+    fi
     # The exact 2.5.10 defect, whatever its size: a top-level `var name[N]` is
     # N 8-byte slots, not N bytes. Declare a top-level buffer `var name: u8[N]`.
     if grep -nE '^var[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]*\[' src/*.cyr; then

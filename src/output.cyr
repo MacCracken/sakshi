@@ -730,14 +730,13 @@ fn sakshi_clear_emit_hook(): i64 {
 var _sk_chrome_fd: i64 = 0 - 1;
 var _sk_chrome_pid: i64 = 1;
 # The writer while a trace is open, else 0. The emit paths call it through this
-# pointer, never by name, so the only reference to _sk_chrome_write is the one
-# in sakshi_output_chrome_trace, and a program that never opens a trace should
-# not carry the JSON writer. It is a closure there, not `&_sk_chrome_write`:
-# cyrius DCE (6.7.18) roots every `&fn`, even one inside a dead fn, but a closure
-# has no range of its own, so the call inside it is followed only from a live
-# host. Measured on the x86_64 smoke under CYRIUS_DCE=1: 42,112 B with the `&`,
-# 38,016 B with the closure. If cyrius changes either rule, the cost comes back
-# as size only.
+# pointer, never by name, so the only reference to _sk_chrome_write is the
+# `&_sk_chrome_write` in sakshi_output_chrome_trace. Since cyrius 6.7.21, DCE
+# follows an `&fn` only from a live fn, so a program that never opens a trace
+# does not carry the JSON writer (about 4 KB on x86_64). 2.6.1 to 2.7.1
+# published it as a closure instead, because DCE until 6.7.20 rooted every
+# `&fn`, even one inside a dead fn; on those toolchains the cost is back, as
+# size only.
 var _sk_chrome_writer: i64 = 0;
 # Writers between their fd load and the end of their write (atomic). Close
 # finishes a trace only once this is 0.
@@ -796,7 +795,7 @@ fn sakshi_output_chrome_trace(path): i64 {
     # The reset above is in place before any writer can see the fd.
     atomic_fence();
     atomic_store(&_sk_chrome_fd, fd);
-    _sk_chrome_writer = |ts, level, name, name_len, kv| _sk_chrome_write(ts, level, name, name_len, kv);
+    _sk_chrome_writer = &_sk_chrome_write;
     return fd;
 }
 
