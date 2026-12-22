@@ -81,18 +81,21 @@ assert_eq(tb_esc_bad, 0, "one ESC, at every 11th byte up to 253");
 #ifdef CYRIUS_TARGET_LINUX
 test_group("a line does not read past the page its bytes came from");
 
-# Two pages, the second unreadable. The message starts 241 bytes before the end
-# of the first page, exactly the room a 256-byte line has, and is given as 8192
-# bytes long: a line that stops at its own room touches nothing after the page.
+# Two halves of 64 KiB, the second unreadable. A half is a whole number of pages
+# on every kernel: x86_64 has 4 KiB pages, arm64 4, 16 or 64 KiB, and mprotect
+# refuses an address that is not on a page. The message starts 241 bytes before
+# the end of the first half, exactly the room a 256-byte line has, and is given
+# as 8192 bytes long: a line that stops at its own room touches nothing after it.
 # 9 is mmap, 10 mprotect and 11 munmap: x86_64 numbers, which cyrius translates
 # on aarch64.
-var tb_map = syscall(9, 0, 8192, 3, 0x22, 0 - 1, 0);
-assert_gt(tb_map, 0, "two pages mapped");
-for (var tb_i = 0; tb_i < 4096; tb_i = tb_i + 1) { store8(tb_map + tb_i, 120); }
-assert_eq(syscall(10, tb_map + 4096, 4096, 0), 0, "the second page is unreadable");
+var tb_map = syscall(9, 0, 131072, 3, 0x22, 0 - 1, 0);
+assert_gt(tb_map, 0, "two halves of 64 KiB mapped");
+var tb_end = tb_map + 65536;
+for (var tb_i = 1; tb_i <= 4096; tb_i = tb_i + 1) { store8(tb_end - tb_i, 120); }
+assert_eq(syscall(10, tb_end, 65536, 0), 0, "the second half is unreadable");
 
 # "[12345] [INFO] " is 15 bytes, which leaves 241.
-var tb_m = tb_map + 4096 - 241;
+var tb_m = tb_end - 241;
 assert_eq(_sk_fmt_line(&tb_long, 256, 12345, "INFO", 4, tb_m, 8192), 256, "a message line is cut to cap");
 assert_eq(memeq(&tb_long + 248, "xxxx...\n", 8), 1, "and ends in its marker and newline");
 # "[12345] [ENTER] " is 16 bytes, "[12345] [EXIT] " 15.
@@ -100,7 +103,7 @@ assert_eq(_sk_fmt_span(&tb_long, 256, 12345, "ENTER", 5, tb_m + 1, 8192, 0), 256
 assert_eq(memeq(&tb_long + 248, "xxxx...\n", 8), 1, "with the same end");
 assert_eq(_sk_fmt_span(&tb_long, 256, 12345, "EXIT", 4, tb_m, 8192, 777), 256, "and an EXIT line");
 assert_eq(memeq(&tb_long + 248, "xxxx...\n", 8), 1, "with the same end");
-syscall(11, tb_map, 8192);
+syscall(11, tb_map, 131072);
 #endif
 
 var r = assert_summary();
