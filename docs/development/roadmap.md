@@ -1,11 +1,13 @@
 # Sakshi Development Roadmap
 
-> **Current: v2.7.1** (pin: cyrius 6.7.18; the bundle needs cyrius ≥ 6.7.3, for `const` and,
-> since 2.7.0, `bool`). One portable source builds for Linux x86_64 and aarch64, Windows PE,
-> macOS (x86_64 and arm64), AGNOS and the cx bytecode target. CI runs every test file natively,
-> under qemu-aarch64, under wine (PE) and on cxvm, compiles them for AGNOS and both Mach-O
-> targets, and runs the clock fallback under `qemu-x86_64 -cpu qemu64` (an x86 CPU with no
-> invariant TSC). The public API has been stable since 2.2.0.
+> **Current: v2.7.2** (pin: cyrius 6.8.0; the bundle needs cyrius ≥ 6.7.3, for `const` and,
+> since 2.7.0, `bool`, and ≥ 6.7.21 for the sizes the README gives). One portable source
+> builds for Linux x86_64 and aarch64, Windows PE, macOS (x86_64 and arm64), AGNOS and the cx
+> bytecode target. CI runs every test file natively, under qemu-aarch64, under wine (PE) and
+> on cxvm, compiles them for AGNOS and both Mach-O targets, and runs the clock fallback under
+> `qemu-x86_64 -cpu qemu64` (an x86 CPU with no invariant TSC). 2.7.2's test files also passed
+> on hardware: a Raspberry Pi 4, Windows, and an Apple silicon and an Intel Mac. The public
+> API has been stable since 2.2.0.
 >
 > Shipped history lives in [`CHANGELOG.md`](../../CHANGELOG.md), audit findings in
 > [`docs/audit/`](../audit/). This file tracks only what's ahead.
@@ -17,8 +19,10 @@
 - **Private names consumers call.** Keep their names and signatures in any refactor:
   - `_sk_log` (about 30 files across the ecosystem) and `_sk_log_level`;
   - `_sk_now_ns` (vidya, four sites);
-  - `_sk_cpuid_invariant_tsc` and `_sk_clock_init` (vani 1.3.1);
-  - `_sk_clock_init_done` (yukti 2.5.0 sets it from a top-level initializer);
+  - `_sk_cpuid_invariant_tsc` and `_sk_clock_init` (vani up to 1.3.1; 1.3.2 calls
+    `sakshi_clock_init`);
+  - `_sk_clock_init_done` (yukti up to 2.5.0 sets it from a top-level initializer; 2.5.1 does
+    not);
   - `_sk_tsc_scale`, `_sk_tsc_freq_hz` and `_sk_open`;
   - `_sk_file_fd` (thoth calls `exec_fd_cloexec` on it);
   - `_sk_emit_hook` (an agnosai test).
@@ -36,28 +40,9 @@
 
 ## 2.7.x — patches
 
-No sakshi code change is queued. What is open needs hardware or another repo.
-
-- **Hardware runs (no code).**
-  - **Windows** (e.g. cyrius's cass). The append fix and the QPC clock were verified under wine
-    only. 2.5.3 checked the append: a DCE-off PE built by cyrius 6.6.2 left 1 line after two
-    sessions, and one built by 6.6.6 left 2. 2.5.4 moved the reference clock to
-    QueryPerformanceCounter. Run the two-session probe: the log must hold both lines, the
-    second timestamp later than the first by the real gap. The same run can confirm that
-    `Sleep(10)` calibration windows clear 2.6.1's 5 ms floor. Tests that write `/tmp/...`
-    resolve to `C:\tmp` there.
-  - **macOS** (arm64 and Intel, e.g. cyrius's ecb and ach). cyrius 6.6.5 and later route
-    `sendto` on both Mach-O arches. A run that sends a datagram through the stdlib on each
-    unblocks lifting sakshi's UDP refusal (2.10.0).
-- **Filed in other repos (no sakshi code; tracked there).** Each waits on a cyrius stdlib with
-  sakshi ≥ 2.6.0 (6.7.18 carries 2.5.10).
-  - **vani: `sakshi_clock_init()` in place of `_sk_cpuid_invariant_tsc` / `_sk_clock_init`.**
-    vani `docs/development/issues/2026-12-07-observability-enable-uses-sakshi-privates.md`.
-  - **yukti: drop `_yk_sakshi_clock_guard`**, which writes `_sk_clock_init_done` to work
-    around the exit 2.6.0 removed. yukti
-    `docs/development/issues/2026-12-07-sakshi-clock-guard-obsolete-after-sakshi-2-6.md`.
-  - **vidya** moves off `_sk_now_ns` once 2.8.0 has a public timestamp; nothing to file
-    before then.
+No sakshi code change is queued. The hardware runs 2.6.2 asked for are done (2.7.2's CHANGELOG),
+and vani 1.3.2 and yukti 2.5.1 have dropped the sakshi privates they used. Still open elsewhere:
+**vidya** moves off `_sk_now_ns` once 2.8.0 has a public timestamp; nothing to file before then.
 
 ## 2.8.0 — errors meet logs: structured events
 
@@ -104,10 +89,12 @@ Filtering is one global, `_sk_log_level`.
 - **fork with an open trace.** Re-read the pid when it changes, so a child's records carry
   its own, and make a child's close leave the parent's file alone (2.6.2 documents both).
 - **Name the process in the trace's metadata record.** It says `sakshi` today.
-- **UDP output on macOS**, after the 2.6.2 Mac runs.
+- **UDP output on macOS.** 2.7.2's runs met the condition: on arm64 and on Intel, a `sendto`
+  through the stdlib delivered its datagram to a local listener.
   - Lift the refusal in `sakshi_output_udp`.
-  - Write Darwin's `sockaddr_in`, whose first two bytes are `sin_len` and `sin_family`. The
-    Linux layout sakshi builds reads there as length 2, family 0.
+  - Write Darwin's `sockaddr_in`, whose first two bytes are `sin_len` and `sin_family`. Both
+    Macs also delivered a datagram sent with the Linux layout sakshi builds, which holds
+    length 2 and family 0 there, but that is not the documented layout.
   - A call that returned -1 then returns an fd, which is why this is not a patch.
 
 ## Later 2.x — each waits for a consumer that needs it
@@ -128,9 +115,9 @@ Filtering is one global, `_sk_log_level`.
 - **Rate limiting and sampling:** drop repeated events and/or sample 1 in K on high-volume
   paths. spdlog's `dup_filter_sink` is the same idea.
 - **A level from the environment.** The old plan, `sakshi_init_from_env` on cyrius's
-  `getenv`, no longer fits. In 6.7.18 `getenv` reads `/proc/self/environ` and returns a
-  heap copy, which would add `io` and `alloc` to `dist/sakshi.deps` and heap allocation to a
-  library that promises none. Prefer a level-name parser the caller feeds.
+  `getenv`, no longer fits. `getenv` returns a heap copy (cyrius 6.8.0), which would add
+  `io` and `alloc` to `dist/sakshi.deps` and heap allocation to a library that promises
+  none. Prefer a level-name parser the caller feeds.
 - **journald priority.** Under systemd, stderr lines without an sd-daemon `<N>` prefix are
   stored at `info`, so `journalctl -p err` never sees a sakshi error. Either fix works:
   - an opt-in prefix on the stderr target (`<3>` for ERROR, ...);
@@ -154,45 +141,28 @@ Filtering is one global, `_sk_log_level`.
   event's format byte. The same stamps give the atomic ring what the plain ring got in 2.7.0:
   a read that starts on its oldest whole event. A lock-free tail without them could read a
   header a producer has reserved but not yet written, so 2.7.0 documents the limit instead.
+- **An acquire load for the clock's first calibration.** On aarch64, a timestamp another thread
+  takes at the instant the first calibration is published can be off (see `_sk_clock_install`).
+  `atomic_load_acquire` (cyrius 6.7.20) on the scale closes that, and raises the bundle's
+  minimum toolchain from 6.7.3 to 6.7.20, so it waits for a minor that raises it anyway. No run
+  has shown the race; `sakshi_clock_init` before starting threads avoids it.
 
 ## Blocked on cyrius (upstream)
 
-All filed in cyrius's `docs/development/issues/`, each reproduced on cyrius 6.7.18 and checked
-against cyrius's open and archived issues, roadmaps and CHANGELOG for an existing filing.
+Of the eight filings 2.6.1 made, seven shipped in cyrius 6.7.20 to 6.7.22 (2.7.2 checked each on
+6.8.0). One is open:
 
 - **Constant `if` arms are not folded.** `2026-10-08-constant-if-arms-not-folded.md` (DEAD-10,
   placed on cyrius's DCE compaction arc). sakshi uses `#ifdef _SK_ANY_OFF` around the level-off
   mask since 2.6.1.
-- **DCE roots every `&fn`, even one inside a dead fn.**
-  `2026-12-07-dce-roots-an-address-taken-in-a-dead-fn.md`. sakshi works around it since 2.6.1 by
-  publishing the chrome writer as a closure, which DCE follows only from a live host.
-- **DCE keeps a global that only dead fns use.** `2026-12-07-dce-keeps-globals-only-dead-fns-use.md`
-  (the globals side of the open `2026-10-29-anuenue-dce-keeps-literals-of-dead-code.md`). The two
-  4 KiB rings ship in every binary that includes sakshi, whether or not a ring target is selected.
-- **Zero-initialised globals are written into the file.**
-  `2026-12-07-zero-initialised-globals-are-written-into-the-file.md`. About 9 KB of sakshi's
-  binary contribution is zero bytes. binutils' `size` reports them as bss, which is the number
-  `scripts/check.sh`'s static-data budget reads.
-- **Frame-trim drops the dead callee-saved restores but not the saves.**
-  `2026-12-07-frame-trim-keeps-dead-callee-saved-saves.md`.
-- **`-D NAME=VALUE` and a bare `-D SAKSHI_LEVEL` are silent.**
-  `2026-12-07-cli-define-name-equals-value-is-silent.md`. The first defines a name containing
-  `=`; the second reads as 0 in `#if`. Both are documented since 2.6.1.
-- **No acquire load.** `2026-12-07-atomic-has-no-acquire-load.md`. `atomic_load` is a plain
-  `ldr` on aarch64. An `ldar` would close the one aarch64 timestamp that can be off at the
-  instant the first calibration is published (see `_sk_clock_install`).
-- **The runtime does not reopen fds 0-2 at start.**
-  `2026-12-07-runtime-does-not-reopen-closed-std-fds-at-start.md`. A process started with fd 2
-  closed gives fd 2 to its first open file, and sakshi's default target logs into it (documented
-  in the README since 2.6.2).
 
 ## 3.0 — breaking changes
 
 - **Binary event header v2:** a u16 category, a slot for the error code and context, and
   the atomic ring's generation stamps. UDP packets carry no version marker, so this breaks
   existing readers.
-- **File-level `private` for internals**, once vani, yukti and vidya have public
-  replacements for the names they call (see Constraints).
+- **File-level `private` for internals**, once every caller under Constraints has a public
+  replacement (vani and yukti have moved already).
   - Cross-file internals in `src/` then need `public`, or `src/` is consolidated.
   - This also ends the `_sk_` name-collision class. mabda and vani renamed helpers to
     avoid it, and sankhya and shravan define `_sk_*` functions of their own.
