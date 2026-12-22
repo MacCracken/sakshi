@@ -249,7 +249,10 @@ jobs:
           # run and emit. Pre-6.1.16 this crashed (exit 127) on the unresolved
           # stdlib vec_get/vec_len path; this step is what proves it's fixed and
           # guards against a regression. Mirrors the build-windows/wine assert.
-          out=$("$QEMU_AARCH64" build/sakshi-smoke-aarch64 2>&1 || true)
+          # The install step above sets QEMU_AARCH64; without it, look on PATH as
+          # scripts/check.sh does.
+          qemu=${QEMU_AARCH64:-$(command -v qemu-aarch64-static || command -v qemu-aarch64)}
+          out=$("$qemu" build/sakshi-smoke-aarch64 2>&1 || true)
           echo "----- aarch64 binary output -----"
           echo "$out"
           echo "---------------------------------"
@@ -302,8 +305,9 @@ jobs:
       WINEDLLOVERRIDES: "mscoree,mshtml="
       # On a fault, fail with output instead of waiting on winedbg.
       WINEDBG_NOCRASHDLG: "1"
-      WINEPREFIX: ${{ github.workspace }}/.winepfx
       WINEARCH: win64
+      # WINEPREFIX: the smoke step below sets the prefix scripts/check.sh's win
+      # gate defaults to, build/wineprefix, so both steps share one (2.7.2).
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -369,6 +373,7 @@ jobs:
           # dropped in 2.4.13 (verified with DISPLAY and WAYLAND_DISPLAY both
           # unset). Supplying a display is not merely redundant here: it is
           # what lets wine's first-run Mono/Gecko installer dialog appear.
+          export WINEPREFIX="$PWD/build/wineprefix"
           out=$(wine build/sakshi-smoke.exe 2>&1 || true)
           echo "----- PE binary output -----"
           echo "$out"
