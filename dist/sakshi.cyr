@@ -1740,11 +1740,12 @@ fn sakshi_aring_clear(): i64 {
 # asymmetry is worse than a missing pair: the socket call SUCCEEDS and returns a
 # real fd, so sakshi_output_udp reported success and flipped the target, and
 # every event afterwards issued an untranslated syscall number. cyrius 6.6.5 and
-# later route sendto on both Mach-O arches; the refusal stays until a run on real
-# arm64 and Intel Macs proves the pair (roadmap). For whoever lifts it: Darwin's
-# sockaddr_in starts with a u8 sin_len and a u8 sin_family, so the Linux layout
-# built below (a u16 family of 2) reads there as sin_len 2, family 0; write
-# Darwin's layout explicitly.
+# later route sendto on both Mach-O arches, and 2.7.2's runs on real arm64 and
+# Intel Macs delivered a datagram. The refusal goes in 2.10.0 (roadmap), not in a
+# patch: a call that returned -1 then returns an fd. For whoever lifts it:
+# Darwin's sockaddr_in starts with a u8 sin_len and a u8 sin_family. The Linux
+# layout built below (a u16 family of 2) holds sin_len 2, family 0 there; both
+# Macs took it, but it is not the documented layout, so write Darwin's.
 #
 # NOT SUPPORTED ON cx (cyrius-x bytecode, cxvm) either (2.5.9). Since cyrius
 # 6.7.14 cxvm answers any number it does not translate or serve with -38, and
