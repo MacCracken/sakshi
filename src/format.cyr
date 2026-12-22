@@ -135,7 +135,13 @@ fn _sk_buf_write_string(buf, pos, cap, s, slen): i64 {
 # ep points at two i64 slots that receive the [start, end) of the last escape
 # written, which _sk_fmt_unsplit needs when the line is cut; they are left alone
 # when none is.
+#
+# Only the first cap - pos bytes of s can reach buf, since each takes at least
+# one byte of output, so only they are read (2.7.2). 2.7.0 and 2.7.1 scanned
+# all slen of them: a 256-byte line then cost time in proportion to the message
+# (3.6 ms for 16 MiB) and read every page of it.
 fn _sk_buf_write_text(buf, pos, cap, s, slen, ep): i64 {
+    if (slen > cap - pos) { slen = cap - pos; }
     var k7f = 0x7F7F7F7F7F7F7F7F;
     var k60 = 0x6060606060606060;
     var k01 = 0x0101010101010101;

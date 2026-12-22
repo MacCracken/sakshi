@@ -1,0 +1,106 @@
+# Test: a text line reads only the bytes it can show (2.7.2).
+#
+# A text line holds at most cap bytes, whatever the message's length. From 2.7.0
+# to 2.7.1 _sk_buf_write_text looked for control bytes in the whole message, so
+# the cost of one stderr or file line grew with the message (a 16 MiB one took
+# milliseconds for a 256-byte line), and every page of it was read.
+#
+# First, on every target: a message longer than the line gives the same bytes as
+# its first cap bytes do, whatever it holds. Then, on Linux, where a page can be
+# made unreadable: a line never reads past the page its bytes came from. On
+# 2.7.1 that group dies with SIGSEGV.
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+test_group("a message longer than the line gives what its first cap bytes give");
+
+var tb_msg: u8[600];
+var tb_long: u8[300];
+var tb_cut: u8[300];
+# kind: 0 letters, 1 one control byte in seven, 2 control bytes only, 3 two-byte
+# UTF-8, 4 letters with one ESC that walks through the message.
+fn _tb_fill(kind, salt): i64 {
+    for (var i = 0; i < 600; i = i + 1) {
+        var c = 97 + (i + salt) % 26;
+        if (kind == 1 && (i + salt) % 7 == 0) { c = (i + salt) % 32; }
+        if (kind == 2) { c = (i + salt) % 32; }
+        if (kind == 3) {
+            c = 0xC3;
+            if ((i + salt) % 2 == 1) { c = 0xA9; }
+        }
+        if (kind == 4 && i == salt) { c = 27; }
+        store8(&tb_msg + i, c);
+    }
+    return 0;
+}
+# Lines, over every cap from 0 to 259, whose bytes or length differ between the
+# 600-byte message and its first cap bytes, in each of the three line shapes.
+fn _tb_diffs(): i64 {
+    var bad = 0;
+    for (var cap = 0; cap < 260; cap = cap + 1) {
+        for (var shape = 0; shape < 3; shape = shape + 1) {
+            var a = 0;
+            var b = 0;
+            if (shape == 0) {
+                a = _sk_fmt_line(&tb_long, cap, 12345, "INFO", 4, &tb_msg, 600);
+                b = _sk_fmt_line(&tb_cut, cap, 12345, "INFO", 4, &tb_msg, cap);
+            }
+            if (shape == 1) {
+                a = _sk_fmt_span(&tb_long, cap, 12345, "ENTER", 5, &tb_msg, 600, 0);
+                b = _sk_fmt_span(&tb_cut, cap, 12345, "ENTER", 5, &tb_msg, cap, 0);
+            }
+            if (shape == 2) {
+                a = _sk_fmt_span(&tb_long, cap, 12345, "EXIT", 4, &tb_msg, 600, 777);
+                b = _sk_fmt_span(&tb_cut, cap, 12345, "EXIT", 4, &tb_msg, cap, 777);
+            }
+            if (a != cap || b != cap) { bad = bad + 1; }
+            if (memeq(&tb_long, &tb_cut, cap) != 1) { bad = bad + 1; }
+        }
+    }
+    return bad;
+}
+_tb_fill(0, 0);
+assert_eq(_tb_diffs(), 0, "letters");
+_tb_fill(1, 3);
+assert_eq(_tb_diffs(), 0, "a control byte in every seven");
+_tb_fill(2, 5);
+assert_eq(_tb_diffs(), 0, "control bytes only");
+_tb_fill(3, 0);
+assert_eq(_tb_diffs(), 0, "two-byte UTF-8");
+var tb_esc_bad = 0;
+for (var tb_at = 0; tb_at < 264; tb_at = tb_at + 11) {
+    _tb_fill(4, tb_at);
+    tb_esc_bad = tb_esc_bad + _tb_diffs();
+}
+assert_eq(tb_esc_bad, 0, "one ESC, at every 11th byte up to 253");
+
+#ifdef CYRIUS_TARGET_LINUX
+test_group("a line does not read past the page its bytes came from");
+
+# Two pages, the second unreadable. The message starts 241 bytes before the end
+# of the first page, exactly the room a 256-byte line has, and is given as 8192
+# bytes long: a line that stops at its own room touches nothing after the page.
+# 9 is mmap, 10 mprotect and 11 munmap: x86_64 numbers, which cyrius translates
+# on aarch64.
+var tb_map = syscall(9, 0, 8192, 3, 0x22, 0 - 1, 0);
+assert_gt(tb_map, 0, "two pages mapped");
+for (var tb_i = 0; tb_i < 4096; tb_i = tb_i + 1) { store8(tb_map + tb_i, 120); }
+assert_eq(syscall(10, tb_map + 4096, 4096, 0), 0, "the second page is unreadable");
+
+# "[12345] [INFO] " is 15 bytes, which leaves 241.
+var tb_m = tb_map + 4096 - 241;
+assert_eq(_sk_fmt_line(&tb_long, 256, 12345, "INFO", 4, tb_m, 8192), 256, "a message line is cut to cap");
+assert_eq(memeq(&tb_long + 248, "xxxx...\n", 8), 1, "and ends in its marker and newline");
+# "[12345] [ENTER] " is 16 bytes, "[12345] [EXIT] " 15.
+assert_eq(_sk_fmt_span(&tb_long, 256, 12345, "ENTER", 5, tb_m + 1, 8192, 0), 256, "so is an ENTER line");
+assert_eq(memeq(&tb_long + 248, "xxxx...\n", 8), 1, "with the same end");
+assert_eq(_sk_fmt_span(&tb_long, 256, 12345, "EXIT", 4, tb_m, 8192, 777), 256, "and an EXIT line");
+assert_eq(memeq(&tb_long + 248, "xxxx...\n", 8), 1, "with the same end");
+syscall(11, tb_map, 8192);
+#endif
+
+var r = assert_summary();
