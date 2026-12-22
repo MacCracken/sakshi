@@ -5,6 +5,82 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.2] - 2026-12-22
+
+A patch release on cyrius 6.8.0. No public name is added, removed or changed, and every line, record and event is
+byte-identical to 2.7.1's.
+
+### Fixed
+
+- **A text line reads only the bytes it can show.** Since 2.7.0, `_sk_buf_write_text` looked for control bytes in the
+  whole message, though a line on stderr or the file target holds at most 256 bytes (and one from
+  `sakshi_ring_decode_event`, what the caller's buffer holds). So one line's cost grew with the message, and every page
+  of it was read. The scan now stops at the room the line has left: every input byte takes at least one byte of output,
+  so nothing past it can appear.
+  - **Cost of one 256-byte line** (x86_64, cyrius 6.8.0, best of 5, on a shared machine):
+
+    | message | 2.7.1 | 2.7.2 |
+    |---|---|---|
+    | 256 B | 120 ns | 120 ns |
+    | 4 KiB | 952 ns | 110 ns |
+    | 64 KiB | 14,056 ns | 120 ns |
+    | 16 MiB | 3,618,388 ns | 119 ns |
+
+  - **Same output.** 200,000 random lines (four kinds of message, lengths -2 to 509, caps 0 to 299, all three line shapes)
+    from the old and the new writer compare equal.
+  - Test: `tests/tcyr/text_line_bounded.tcyr` (13 rows on Linux, 5 elsewhere). On 2.7.1 it dies with SIGSEGV on a message
+    whose next page is unreadable.
+- **`tests/tcyr/sakshi.tcyr` passes on a Raspberry Pi and on real Windows.** Two rows held aarch64's timer to an x86
+  counter's rate (over 500 MHz; the board's `CNTFRQ_EL0` is 54 MHz), and one opened `/dev/null`, which Windows calls
+  `NUL`. qemu and wine passed all three. Test defects only; the row counts are unchanged.
+
+### Changed
+
+- **The cyrius pin is 6.8.0** (was 6.7.18). `cyrius.lock` has 22 rows: `alloc_scope.cyr` and `fatal.cyr` are new (both
+  come with `alloc`), and 19 of the other 20 changed. `dist/sakshi.deps` is still `fnptr` and `atomic`, and the bundle's
+  minimum toolchain is still 6.7.3. The unmodified 2.7.1 sources passed every gate and lane on 6.8.0 first.
+- **The chrome trace's writer is published as `&_sk_chrome_write` again.** 2.6.1 made it a closure, because cyrius's DCE
+  kept every fn whose address was taken, even inside a dead fn. cyrius 6.7.21 fixed that, so a program that opens no trace
+  still drops the JSON writer. `scripts/check.sh smoke` now checks that it does.
+  - On a toolchain older than 6.7.21, a `CYRIUS_DCE=1` build that opens no trace carries the writer again, about 4 KB.
+    Nothing else differs there.
+- **Size**, against a program that does not include sakshi (x86_64, `CYRIUS_DCE=1`, cyrius 6.8.0 for both columns):
+
+  | | 2.7.1 | 2.7.2 |
+  |---|---|---|
+  | code, logging one line | 11,168 B | 11,240 B |
+  | code, logging one line with a chrome trace open | 16,368 B | 16,256 B |
+  | code, included but never called | 704 B | 704 B |
+  | static data, logging one line | 8,753 B | 8,753 B |
+
+  2.7.0's figures (15,227 B of code, 1,812 B when never called) were measured on cyrius 6.7.18; the rest of the drop is
+  the compiler's.
+
+- **CI:** the two emulator smoke steps no longer need variables only GitHub or the package-install step sets. The wine
+  prefix is `build/wineprefix`, the one `scripts/check.sh win` uses, and the qemu step looks on `PATH` when `QEMU_AARCH64`
+  is unset, as `check.sh` does.
+
+### Documentation
+
+- **`SAKSHI_LEVEL` can be set from the command line or the manifest:** `-D 'SAKSHI_LEVEL 3'`, or
+  `[build] defines = ["SAKSHI_LEVEL 3"]`, with a space before the value. `src/trace.cyr` said that `-D` carries no value.
+  `scripts/test.sh` now builds that spelling and checks which levels it leaves. A bare `-D SAKSHI_LEVEL` still leaves only
+  FATAL, silently. `-D SAKSHI_LEVEL=3` still leaves every level in, and cyrius warns of it since 6.7.22.
+- The README and `src/lib.cyr` say when the runtime reopens a closed fd 0-2: in a set-id start on Linux (cyrius 6.7.22),
+  not in an ordinary one.
+- **Roadmap:** seven of the eight cyrius filings 2.6.1 made have shipped and are struck. Folding a constant `if` is the
+  one left.
+
+### Verified on hardware
+
+- **Every test file passes** on a Raspberry Pi 4 (`sakshi.tcyr` 453 rows), Windows, and an Apple silicon and an Intel Mac
+  (383 each).
+- **Windows:** two sessions appending to one log leave both lines. Their timestamps are 1.04 s apart, for a run of about
+  1 s, on a clock calibrated against QueryPerformanceCounter. wine was the only check of 2.5.3's append fix and 2.5.4's
+  clock until now.
+- **macOS:** a datagram sent through the stdlib's `sendto` arrives, on both Macs. sakshi still refuses UDP output there;
+  the roadmap's 2.10.0 lifts that.
+
 ## [2.7.1] - 2026-12-12
 
 ### Fixed
