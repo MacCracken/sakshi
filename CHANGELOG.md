@@ -29,7 +29,7 @@ byte-identical to 2.7.1's.
   - **Same output.** 200,000 random lines (four kinds of message, lengths -2 to 509, caps 0 to 299, all three line shapes)
     from the old and the new writer compare equal.
   - Test: `tests/tcyr/text_line_bounded.tcyr` (13 rows on Linux, 5 elsewhere). On 2.7.1 it dies with SIGSEGV on a message
-    whose next page is unreadable.
+    whose next page is unreadable. It assumes no page size (arm64 kernels have 4, 16 or 64 KiB pages).
 - **`tests/tcyr/sakshi.tcyr` passes on a Raspberry Pi and on real Windows.** Two rows held aarch64's timer to an x86
   counter's rate (over 500 MHz; the board's `CNTFRQ_EL0` is 54 MHz), and one opened `/dev/null`, which Windows calls
   `NUL`. qemu and wine passed all three. Test defects only; the row counts are unchanged.
@@ -53,8 +53,8 @@ byte-identical to 2.7.1's.
   | code, included but never called | 704 B | 704 B |
   | static data, logging one line | 8,753 B | 8,753 B |
 
-  2.7.0's figures (15,227 B of code, 1,812 B when never called) were measured on cyrius 6.7.18; the rest of the drop is
-  the compiler's.
+  2.7.0's figures (15,227 B of code, 1,812 B when never called) were measured on cyrius 6.7.18; the drop from them is the
+  compiler's.
 
 - **CI:** the two emulator smoke steps no longer need variables only GitHub or the package-install step sets. The wine
   prefix is `build/wineprefix`, the one `scripts/check.sh win` uses, and the qemu step looks on `PATH` when `QEMU_AARCH64`
@@ -68,6 +68,7 @@ byte-identical to 2.7.1's.
   FATAL, silently. `-D SAKSHI_LEVEL=3` still leaves every level in, and cyrius warns of it since 6.7.22.
 - The README and `src/lib.cyr` say when the runtime reopens a closed fd 0-2: in a set-id start on Linux (cyrius 6.7.22),
   not in an ordinary one.
+- `src/output.cyr` no longer says macOS UDP waits for a run on real Macs: 2.7.2 made that run (below).
 - **Roadmap:** seven of the eight cyrius filings 2.6.1 made have shipped and are struck. Folding a constant `if` is the
   one left.
 
