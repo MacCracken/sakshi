@@ -30,3 +30,17 @@ mkdir -p build
 "$CYRIUS" build --no-deps tests/tcyr/raw_include.tcyr build/raw_include
 ./build/raw_include
 echo "raw include: ok"
+
+# The compile-time threshold given on the command line, as the README spells it:
+# a value after a space (2.7.2). -D SAKSHI_LEVEL=3 defines a different name.
+echo "=== -D 'SAKSHI_LEVEL 3' keeps FATAL to INFO ==="
+printf '%s\n' 'include "dist/sakshi.cyr"' 'sakshi_set_level(SK_TRACE);' \
+  'sakshi_fatal("m", 1);' 'sakshi_error("m", 1);' 'sakshi_warn("m", 1);' \
+  'sakshi_info("m", 1);' 'sakshi_debug("m", 1);' 'sakshi_trace("m", 1);' \
+  'syscall(60, 0);' > build/level_define.cyr
+"$CYRIUS" build --no-deps -D 'SAKSHI_LEVEL 3' build/level_define.cyr build/level_define
+levels=$(./build/level_define 2>&1 | sed -n 's/^\[[0-9]*\] \[\([A-Z]*\)\] m$/\1/p' | tr '\n' ' ')
+if [ "$levels" != "FATAL ERROR WARN INFO " ]; then
+  echo "error: -D 'SAKSHI_LEVEL 3' logged: $levels" >&2; exit 1
+fi
+echo "-D level: ok"

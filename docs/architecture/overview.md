@@ -77,7 +77,17 @@ Every AGNOS Cyrius project. This is the first `include` in every crate.
 
 Every consumer writes `include "lib/sakshi.cyr"`: the cyrius stdlib folds the generated `dist/sakshi.cyr` bundle in under that name, and `[deps.sakshi] modules = ["dist/sakshi.cyr"]` vendors it there. Building against an unreleased checkout is `[deps.sakshi] path = "../sakshi"` plus `cyrius distlib` in sakshi. `include "src/lib.cyr"` is for sakshi's own tests and programs; its module paths resolve only from this repo's root.
 
-The pre-2.0 slim/full split is retired. `CYRIUS_DCE=1` removes the API fns a program never calls (the setup fns and readers: `sakshi_output_buffer`, `sakshi_ring_*`, `sakshi_output_udp`, `sakshi_output_atomic_ring`, the chrome trace and its JSON writer, ...), not the targets it never selects: every program that logs or opens a span keeps the three binary writers (about 1.8 KB on x86_64), because the dispatcher calls them by name, and every program that includes sakshi carries the 8 KiB of ring storage, because DCE keeps every global. Since 2.6.1 the chrome writer is published as a closure rather than `&_sk_chrome_write`, which cyrius 6.7.18's DCE roots even inside a dead fn, so a program that never opens a trace drops it (about 4.7 KB of code). Measured on x86_64 (cyrius 6.7.18, 2.6.1): including sakshi without calling it costs 1.8 KB of code; logging one line, 12.2 KB of code and 9 KB of static data.
+The pre-2.0 slim/full split is retired. `CYRIUS_DCE=1` removes the API fns a program never calls (the setup fns and readers: `sakshi_output_buffer`, `sakshi_ring_*`, `sakshi_output_udp`, `sakshi_output_atomic_ring`, the chrome trace and its JSON writer, ...), not the targets it never selects: every program that logs or opens a span keeps the three binary writers and the 8 KiB of ring storage they name, because the dispatcher, which picks the target at run time, calls them by name. The rings take memory, not bytes in the file. The chrome writer is reached only through a pointer that `sakshi_output_chrome_trace` sets to `&_sk_chrome_write`, so a program that never opens a trace drops it.
+
+Measured on x86_64 (cyrius 6.8.0, 2.7.2, `CYRIUS_DCE=1`), against a program that does not include sakshi:
+
+| | code | static data |
+|---|---|---|
+| included, never called | 0.7 KB | 0.3 KB |
+| logging one line | 11.2 KB | 8.8 KB |
+| logging one line with a chrome trace open | 16.3 KB | 9.0 KB |
+
+These figures need cyrius 6.7.21 or later, whose DCE drops a global and an `&fn` that only dead code names. An older toolchain keeps both rings and the chrome writer (about 4 KB) in every program that includes sakshi.
 
 ## Design Constraints
 

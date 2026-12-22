@@ -18,11 +18,11 @@ In Advaita Vedanta, the *sakshi* is pure observer-consciousness — always prese
 - **Cyrius-native** — first crate designed for Cyrius, not ported from Rust. No serde, no thiserror, no tracing crate abstractions
 - **Foundational** — every AGNOS Cyrius project includes sakshi. It is the first dependency.
 - **Tiny** — the witness should be invisible. Measured on x86_64 with `CYRIUS_DCE=1`
-  (cyrius 6.7.18, 2.7.0): a program that includes sakshi and logs one line carries about
-  15.2 KB of sakshi code and 9 KB of static data (mostly the two 4 KiB rings, which DCE
-  keeps, as it keeps every global); including sakshi without calling it costs 1.8 KB of
-  code. 2.7.0's control-byte escaping added 3.2 KB of the 15.2. The 2-3 KB the project
-  started with remains the aspiration.
+  (cyrius 6.8.0, 2.7.2): a program that includes sakshi and logs one line carries about
+  11.2 KB of sakshi code and 8.8 KB of static data, mostly the two 4 KiB rings, which take
+  memory but no bytes in the file. Including sakshi without calling it costs 0.7 KB of
+  code and 0.3 KB of static data. The 2-3 KB the project started with remains the
+  aspiration.
 
 ## Architecture
 
@@ -142,8 +142,9 @@ Constraints the bundle carries (the same as `src/lib.cyr`):
   in the child writes the closing `]` while the parent's records still follow
   it. Close the trace before forking, or do not log to it from the child.
 - The default target is fd 2. A process started with fd 2 closed hands fd 2 to
-  the first file it opens, and its log lines then go into that file. The cyrius
-  runtime does not reopen fds 0-2 at start, as libc does for set-id programs.
+  the first file it opens, and its log lines then go into that file. As under
+  libc, the runtime opens `/dev/null` on a closed fd 0-2 only when a set-id
+  program starts (cyrius 6.7.22 and later, on Linux), not in an ordinary start.
   A program that can be started that way should open `/dev/null` onto a closed
   fd 0-2 before it opens anything, or select another target first.
 - `sakshi_ring_read_raw` returns the ring's newest whole events (since 2.7.0),
@@ -161,11 +162,14 @@ Constraints the bundle carries (the same as `src/lib.cyr`):
 Two knobs compile log levels out entirely (the level's fn becomes `return 0;`):
 
 - `#define SAKSHI_LEVEL <0..5>` before the sakshi include keeps that level and
-  the more severe ones: FATAL=0, ERROR=1, WARN=2, INFO=3, DEBUG=4, TRACE=5. The
-  value must be a decimal literal. `#if` reads anything else as 0, silently: an
-  enum name (`#define SAKSHI_LEVEL SK_DEBUG`), a bare `-D SAKSHI_LEVEL` or
+  the more severe ones: FATAL=0, ERROR=1, WARN=2, INFO=3, DEBUG=4, TRACE=5. From
+  the command line or the manifest, write the value after a space:
+  `-D 'SAKSHI_LEVEL 3'`, or `[build] defines = ["SAKSHI_LEVEL 3"]`. The value
+  must be a decimal literal. `#if` reads anything else as 0, silently: an enum
+  name (`#define SAKSHI_LEVEL SK_DEBUG`), a bare `-D SAKSHI_LEVEL` or
   `[build] defines = ["SAKSHI_LEVEL"]` all leave only FATAL. `-D SAKSHI_LEVEL=3`
-  defines a different name and is ignored.
+  defines a different name and leaves every level in; cyrius warns of it since
+  6.7.22.
 - `-D SAKSHI_DISABLE_<LEVEL>` (FATAL, ERROR, WARN, INFO, DEBUG, TRACE) drops one
   level whatever the threshold.
 

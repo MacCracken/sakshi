@@ -56,8 +56,8 @@
 #     records carry the parent's pid (read at open), and a close in the child
 #     writes "]" mid-file. Close the trace before forking.
 #   - The default target is fd 2. A process started with fd 2 closed gives
-#     fd 2 to the first file it opens, and logs into it; the cyrius runtime
-#     does not reopen fds 0-2 at start.
+#     fd 2 to the first file it opens, and logs into it. The cyrius runtime
+#     reopens fds 0-2 only in a set-id start on Linux (since 6.7.22).
 #   - Zero heap allocation.
 #   - UDP output is unencrypted and unauthenticated. Do not send sensitive
 #     data over UDP without an application-layer security wrapper.

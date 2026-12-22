@@ -2535,9 +2535,9 @@ fn sakshi_err_at_span(code, category): i64 {
 #      DEBUG=4, TRACE=5. e.g. `#define SAKSHI_LEVEL 3` keeps fatal..info and
 #      drops debug+trace. Defaults to 5 (everything in) via the #ifndef guard
 #      below, so runtime `sakshi_set_level` still does the filtering unless a
-#      consumer opts in. Set it in source, NOT via `-D`: `cyrius build -D NAME`
-#      carries presence only (no integer value), and the `#if NAME >= VALUE`
-#      directive this relies on needs a `#define NAME VALUE` (cyrius 2.1.0+).
+#      consumer opts in. From the command line or the manifest, write the value
+#      after a space: `cyrius build -D 'SAKSHI_LEVEL 3'`, or
+#      `[build] defines = ["SAKSHI_LEVEL 3"]`.
 #      `fatal` has no threshold gate — it is always compiled in (only the
 #      explicit disable flag below can remove it).
 #      ⚠ The value must be a decimal literal from 0 to 5: `#if` reads anything
@@ -2545,8 +2545,8 @@ fn sakshi_err_at_span(code, category): i64 {
 #      the preprocessor cannot see enums), a bare `-D SAKSHI_LEVEL` or
 #      `[build] defines = ["SAKSHI_LEVEL"]` all compile out error, warn, info,
 #      debug and trace, leaving fatal. And `-D SAKSHI_LEVEL=3` defines a
-#      different name, `SAKSHI_LEVEL=3`, so the default of 5 stays. Neither
-#      warns.
+#      different name, `SAKSHI_LEVEL=3`, so the default of 5 stays; cyrius warns
+#      of that one since 6.7.22.
 #   2. Per-level flags — `-D SAKSHI_DISABLE_<LEVEL>` (FATAL/ERROR/WARN/INFO/
 #      DEBUG/TRACE) drop one specific level regardless of the threshold (e.g.
 #      keep TRACE but silence a noisy DEBUG). A disable flag always wins.

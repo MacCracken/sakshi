@@ -39,10 +39,8 @@ ALL_GATES="$DEFAULT_GATES bench aarch64 qemu64 win cx"
 # instead of 8-byte slots; the DCE smoke measured 11,728 B of bss at 2.6.0, of
 # which about 2.4 KB is the prepended stdlib's. Raise this deliberately, with
 # the reason in the CHANGELOG, when a release adds a buffer.
-# "bss" is what binutils' `size` calls it, because cyrius's section table marks
-# the var area NOBITS. cyrius 6.7.18 writes those bytes, zeros included, into
-# the file (cyrius issue 2026-12-07-zero-initialised-globals-are-written-into-
-# the-file), so this budget bounds file size too.
+# It bounds memory, not file size: since 6.7.20 cyrius leaves zero-initialised
+# globals out of the file. 11,448 B at 2.7.2 on cyrius 6.8.0.
 SMOKE_BSS_BUDGET=16384
 
 # sakshi.tcyr runs at least this many rows on each run lane: 2.7.0's counts
@@ -219,8 +217,9 @@ gate_smoke() {
     [ "$sm_rc" -eq 0 ] || { err "the smoke exited $sm_rc"; exit 1; }
     printf '%s\n' "$sm_out" | grep -q "sakshi smoke ok" || { err "the smoke emitted no 'sakshi smoke ok' line"; exit 1; }
 
-    # Static data. DCE drops unreachable code, not data, so the smoke's bss
-    # holds every top-level buffer sakshi declares.
+    # Static data. DCE also drops a global that only dead code names (cyrius
+    # 6.7.21), so the smoke's bss holds the buffers a program that logs and opens
+    # a span pays for: both rings among them.
     bss=$(size build/sakshi-smoke | awk 'NR == 2 { print $3 }')
     case $bss in
         ''|*[!0-9]*) err "could not read the smoke's bss from size: '$bss'"; exit 1 ;;
