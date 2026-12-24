@@ -6,9 +6,9 @@
 > and the cx bytecode target. CI runs every test file natively, under qemu-aarch64, under wine
 > (PE) and on cxvm, compiles them for AGNOS and both Mach-O targets, and runs the clock
 > fallback under `qemu-x86_64 -cpu qemu64` (an x86 CPU with no invariant TSC). riscv64 has no
-> CI lane yet (2.7.x below); 2.7.3's test files passed under qemu-riscv64 and on an Orange Pi
-> RV2. 2.7.2's also passed on a Raspberry Pi 4, Windows, and an Apple silicon and an Intel
-> Mac. The public API has been stable since 2.2.0.
+> CI lane yet (2.7.x below). 2.7.3's test files passed under qemu-riscv64 and on hardware: an
+> Orange Pi RV2, a Raspberry Pi 4, Windows, and an Apple silicon and an Intel Mac. The public
+> API has been stable since 2.2.0.
 >
 > Shipped history lives in [`CHANGELOG.md`](../../CHANGELOG.md), audit findings in
 > [`docs/audit/`](../audit/). This file tracks only what's ahead.
