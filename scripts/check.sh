@@ -391,9 +391,14 @@ gate_security() {
                 report("hardcoded /etc path")
             # 4. No syscall instruction in inline asm, where rule 1 cannot see
             #    it: x86 syscall (0F 05), sysenter (0F 34), int 0x80 (CD 80),
-            #    aarch64 svc #0 (01 00 00 D4).
+            #    aarch64 svc #0 (01 00 00 D4), riscv64 ecall (73 00 00 00), or
+            #    any of them as a mnemonic (2.7.3).
             u = toupper($0)
-            if (u ~ /0X0F;[ \t]*0X(05|34)([^0-9A-F]|$)/ || u ~ /0XCD;[ \t]*0X80([^0-9A-F]|$)/ || u ~ /0X01;[ \t]*0X00;[ \t]*0X00;[ \t]*0XD4([^0-9A-F]|$)/)
+            sub(/#.*$/, "", u)
+            if (u ~ /0X0F;[ \t]*0X(05|34)([^0-9A-F]|$)/ || u ~ /0XCD;[ \t]*0X80([^0-9A-F]|$)/ ||
+                u ~ /0X01;[ \t]*0X00;[ \t]*0X00;[ \t]*0XD4([^0-9A-F]|$)/ ||
+                u ~ /0X73;[ \t]*0X00;[ \t]*0X00;[ \t]*0X00([^0-9A-F]|$)/ ||
+                u ~ /(^|[ \t{;])(SYSCALL|SYSENTER|INT[ \t]+[0-9A-FX]+|SVC|ECALL)[ \t]*;/)
                 report("a syscall instruction in inline asm")
         }
         END { exit bad }
