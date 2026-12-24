@@ -5,6 +5,60 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.3] - 2026-12-23
+
+A patch release on cyrius 6.8.1. sakshi builds for riscv64 Linux, and an architecture it does not know is refused by
+name. No public or `_sk_*` name is added, removed or changed, and no program for x86_64, aarch64, Windows, macOS or
+AGNOS changes by a byte.
+
+### Fixed
+
+- **An architecture sakshi does not know no longer falls through ten `#ifdef` ladders.** Each gave anything but x86_64
+  and aarch64 nothing (cyrius issue `2026-12-23-five-folds-leave-a-third-architecture-out-of-38-ladders`).
+  - **Before:** the build stopped at *undefined variable '_SK_SYS_WRITE'* in the output code. Behind that error the
+    counter read 0, the clock set up nothing and the tick-to-ns multiply answered 0, all without a word.
+  - **Now:** the number table, `_sk_open`, `_sk_now_ticks` and `_sk_clock_init` each stop the build with *<name> has no
+    arm for this architecture*. The multiply has portable code as its last arm. The readers of x86's CPUID and
+    aarch64's `CNTFRQ_EL0` still answer 0 elsewhere, and say why.
+- **The tick-to-ns multiply is right on cx**, where it answered 0. No output changes there: cx has no counter, so nothing
+  used the answer.
+
+### Added
+
+- **riscv64 Linux.** It needs cyrius's riscv64 compiler, which builds from cyrius's source since 6.8.1 and is in no
+  release yet.
+  - Every output target works, UDP and the chrome trace's pid and tid included.
+  - Timestamps come from the time CSR (`rdtime`). It counts at one constant rate, but no register says which, so the
+    first event measures it for 10 ms, as on x86; `sakshi_clock_init()` does it at startup.
+  - On an Orange Pi RV2 the counter runs at 24 MHz, so timestamps move in steps of 42 ns. One costs 88 ns there; a
+    `clock_gettime` call costs 386 ns (one million calls of each).
+
+### Changed
+
+- **The cyrius pin is 6.8.1** (was 6.8.0). `cyrius.lock` has 23 rows: `syscalls_riscv64_linux.cyr` is new.
+  `dist/sakshi.deps` is still `fnptr` and `atomic`, and the bundle's minimum toolchain is still 6.7.3. The unmodified
+  2.7.2 sources passed every gate and lane on 6.8.1 first.
+- **The security scan reads `asm` by token, as the compiler does**, where a `;` is optional. It knew only x86's and
+  aarch64's bytes, in hex, with a `;` between them and on one line. Now riscv64's `ecall` and the mnemonics (`ecall`,
+  `svc`, `int 0x80`) count too, and so do bytes in decimal, without a `;` or over several lines. `src/` has none of them.
+  `scripts/check.sh security` also tests the rule, on 30 such forms.
+
+### Tests
+
+- `tests/tcyr/tick_scale.tcyr` is new: 10 exact rows of the multiply, on every target. On 2.7.2 eight are red on cx.
+- `tests/tcyr/syscall_consts.tcyr` pins riscv64's numbers, and `sakshi.tcyr` allows its counter 1 MHz, as aarch64's.
+- **CI has no riscv64 lane yet**, because no cyrius release has the compiler. Until one does, `scripts/check.sh xcompile`
+  compiles the riscv64 arms with the x86_64 compiler and checks their numbers. It also builds the bundle for an
+  architecture with no arm and expects the four refusals. The roadmap has the lane.
+
+### Verified on hardware
+
+- **All 12 test files pass** on an Orange Pi RV2 (`sakshi.tcyr` 453 rows) and under qemu-riscv64, on a Raspberry Pi 4
+  (453), Windows, and an Apple silicon and an Intel Mac (383 each).
+- The programs of cyrius's 966 test files are byte-identical with 2.7.2's bundle and this one on x86_64 and aarch64
+  Linux, Windows, both Macs and AGNOS. For riscv64, 615 of them compile (538 before); the others wait for parts of the
+  compiler.
+
 ## [2.7.2] - 2026-12-22
 
 A patch release on cyrius 6.8.0. No public name is added, removed or changed, and every line, record and event is
