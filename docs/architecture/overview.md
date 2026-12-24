@@ -6,8 +6,8 @@
 
 ```
 sakshi
-├── syscalls   — arch-dispatched syscall numbers (x86_64 / aarch64 / AGNOS / cx)
-├── clock      — cycle-counter timestamps (rdtsc / cntvct_el0), calibrated and
+├── syscalls   — arch-dispatched syscall numbers (x86_64 / aarch64 / riscv64 / AGNOS / cx)
+├── clock      — cycle-counter timestamps (rdtsc / cntvct_el0 / rdtime), calibrated and
 │                anchored to the platform monotonic clock (comparable across processes);
 │                AGNOS, cx and x86 without an invariant TSC read that clock directly
 ├── error      — packed i64 error codes (code + category + optional context)
@@ -79,7 +79,7 @@ Every consumer writes `include "lib/sakshi.cyr"`: the cyrius stdlib folds the ge
 
 The pre-2.0 slim/full split is retired. `CYRIUS_DCE=1` removes the API fns a program never calls (the setup fns and readers: `sakshi_output_buffer`, `sakshi_ring_*`, `sakshi_output_udp`, `sakshi_output_atomic_ring`, the chrome trace and its JSON writer, ...), not the targets it never selects: every program that logs or opens a span keeps the three binary writers and the 8 KiB of ring storage they name, because the dispatcher, which picks the target at run time, calls them by name. The rings take memory, not bytes in the file. The chrome writer is reached only through a pointer that `sakshi_output_chrome_trace` sets to `&_sk_chrome_write`, so a program that never opens a trace drops it.
 
-Measured on x86_64 (cyrius 6.8.0, 2.7.2, `CYRIUS_DCE=1`), against a program that does not include sakshi:
+Measured on x86_64 (cyrius 6.8.1, 2.7.3, `CYRIUS_DCE=1`), against a program that does not include sakshi:
 
 | | code | static data |
 |---|---|---|
@@ -88,6 +88,23 @@ Measured on x86_64 (cyrius 6.8.0, 2.7.2, `CYRIUS_DCE=1`), against a program that
 | logging one line with a chrome trace open | 16.3 KB | 9.0 KB |
 
 These figures need cyrius 6.7.21 or later, whose DCE drops a global and an `&fn` that only dead code names. An older toolchain keeps both rings and the chrome writer (about 4 KB) in every program that includes sakshi.
+
+## Architectures
+
+Two files know the architecture: `src/syscalls.cyr` (numbers, `_sk_open`) and `src/clock.cyr` (the counter, its
+frequency, the tick-to-ns multiply). Each choice is one `#ifdef .. #else` ladder, and its last `#else` is one of three:
+
+- a refusal by name, where nothing general is right: `#assert 0 == 1, "<fn> has no arm for this architecture"`;
+- portable code (the multiply);
+- a comment that says why nothing is right there (CPUID, `CNTFRQ_EL0`).
+
+So a new architecture stops the build at each place that needs an arm: the number table, `_sk_open`, `_sk_now_ticks`
+and `_sk_clock_init`. `scripts/check.sh xcompile` builds the bundle for an architecture with no arm and checks the four
+messages (2.7.3).
+
+riscv64 Linux (2.7.3) needs cyrius's riscv64 compiler, which no cyrius release has yet. Its counter, the time CSR, runs
+at one constant rate, but no register says which, so sakshi measures it as it measures x86's: 24 MHz on an Orange Pi
+RV2, 42 ns a tick.
 
 ## Design Constraints
 

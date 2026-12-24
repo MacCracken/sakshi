@@ -18,7 +18,7 @@ In Advaita Vedanta, the *sakshi* is pure observer-consciousness — always prese
 - **Cyrius-native** — first crate designed for Cyrius, not ported from Rust. No serde, no thiserror, no tracing crate abstractions
 - **Foundational** — every AGNOS Cyrius project includes sakshi. It is the first dependency.
 - **Tiny** — the witness should be invisible. Measured on x86_64 with `CYRIUS_DCE=1`
-  (cyrius 6.8.0, 2.7.2): a program that includes sakshi and logs one line carries about
+  (cyrius 6.8.1, 2.7.3): a program that includes sakshi and logs one line carries about
   11.2 KB of sakshi code and 8.8 KB of static data, mostly the two 4 KiB rings, which take
   memory but no bytes in the file. Including sakshi without calling it costs 0.7 KB of
   code and 0.3 KB of static data. The 2-3 KB the project started with remains the
@@ -30,8 +30,8 @@ In Advaita Vedanta, the *sakshi* is pure observer-consciousness — always prese
 sakshi/
   src/
     lib.cyr         — public API, includes all modules (sakshi's own tests and programs)
-    syscalls.cyr    — arch-dispatched syscall numbers (x86_64 / aarch64 / AGNOS / cx)
-    clock.cyr       — cycle-counter timestamps (rdtsc / cntvct_el0), calibrated and
+    syscalls.cyr    — arch-dispatched syscall numbers (x86_64 / aarch64 / riscv64 / AGNOS / cx)
+    clock.cyr       — cycle-counter timestamps (rdtsc / cntvct_el0 / rdtime), calibrated and
                       anchored to the platform monotonic clock (cx, and x86 with no
                       invariant TSC, read that clock)
     error.cyr       — packed error codes, categories, context
@@ -89,7 +89,7 @@ fn parse_header(p) {
     # ... work ...
 }
 
-# Clock setup now rather than in the first event (10-80 ms on x86), and which
+# Clock setup now rather than in the first event (10-80 ms on x86 and riscv64), and which
 # clock is in force: SK_CLOCK_COUNTER, or SK_CLOCK_REFERENCE on a host with no
 # usable cycle counter.
 var clock = sakshi_clock_init();

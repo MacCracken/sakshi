@@ -1,13 +1,14 @@
 # Sakshi Development Roadmap
 
-> **Current: v2.7.2** (pin: cyrius 6.8.0; the bundle needs cyrius ≥ 6.7.3, for `const` and,
+> **Current: v2.7.3** (pin: cyrius 6.8.1; the bundle needs cyrius ≥ 6.7.3, for `const` and,
 > since 2.7.0, `bool`, and ≥ 6.7.21 for the sizes the README gives). One portable source
-> builds for Linux x86_64 and aarch64, Windows PE, macOS (x86_64 and arm64), AGNOS and the cx
-> bytecode target. CI runs every test file natively, under qemu-aarch64, under wine (PE) and
-> on cxvm, compiles them for AGNOS and both Mach-O targets, and runs the clock fallback under
-> `qemu-x86_64 -cpu qemu64` (an x86 CPU with no invariant TSC). 2.7.2's test files also passed
-> on hardware: a Raspberry Pi 4, Windows, and an Apple silicon and an Intel Mac. The public
-> API has been stable since 2.2.0.
+> builds for Linux x86_64, aarch64 and riscv64, Windows PE, macOS (x86_64 and arm64), AGNOS
+> and the cx bytecode target. CI runs every test file natively, under qemu-aarch64, under wine
+> (PE) and on cxvm, compiles them for AGNOS and both Mach-O targets, and runs the clock
+> fallback under `qemu-x86_64 -cpu qemu64` (an x86 CPU with no invariant TSC). riscv64 has no
+> CI lane yet (2.7.x below); 2.7.3's test files passed under qemu-riscv64 and on an Orange Pi
+> RV2. 2.7.2's also passed on a Raspberry Pi 4, Windows, and an Apple silicon and an Intel
+> Mac. The public API has been stable since 2.2.0.
 >
 > Shipped history lives in [`CHANGELOG.md`](../../CHANGELOG.md), audit findings in
 > [`docs/audit/`](../audit/). This file tracks only what's ahead.
@@ -39,6 +40,15 @@
 ---
 
 ## 2.7.x — patches
+
+- **A riscv64 lane, at the first pin whose cyrius release has `cycc_riscv64`** (planned for
+  cyrius 6.8.2; 6.8.1's archive has no such compiler, and `cyrius build` no flag for it).
+  - `scripts/check.sh riscv64`, beside `aarch64`: every `tests/tcyr` file built for riscv64 and
+    run under qemu-riscv64, `sakshi.tcyr` held to 453 rows; and a CI job like `build-aarch64`.
+  - Drop the stand-in then: the half of the `xcompile` gate that gives the riscv64 arms
+    x86_64's name and compiles them.
+  - qemu cannot stand for a board here. Its time CSR runs at the host's rate (about 2 GHz),
+    so a test that expects a fast counter passes there and fails at 24 MHz.
 
 No sakshi code change is queued. The hardware runs 2.6.2 asked for are done (2.7.2's CHANGELOG),
 and vani 1.3.2 and yukti 2.5.1 have dropped the sakshi privates they used. Still open elsewhere:
@@ -141,8 +151,9 @@ Filtering is one global, `_sk_log_level`.
   event's format byte. The same stamps give the atomic ring what the plain ring got in 2.7.0:
   a read that starts on its oldest whole event. A lock-free tail without them could read a
   header a producer has reserved but not yet written, so 2.7.0 documents the limit instead.
-- **An acquire load for the clock's first calibration.** On aarch64, a timestamp another thread
-  takes at the instant the first calibration is published can be off (see `_sk_clock_install`).
+- **An acquire load for the clock's first calibration.** On aarch64 and riscv64, a timestamp
+  another thread takes at the instant the first calibration is published can be off (see
+  `_sk_clock_install`).
   `atomic_load_acquire` (cyrius 6.7.20) on the scale closes that, and raises the bundle's
   minimum toolchain from 6.7.3 to 6.7.20, so it waits for a minor that raises it anyway. No run
   has shown the race; `sakshi_clock_init` before starting threads avoids it.
