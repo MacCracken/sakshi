@@ -500,8 +500,8 @@ fn sakshi_aring_clear(): i64 {
 # NOT SUPPORTED ON AGNOS: it has no BSD socket / sendto.
 #
 # Each refusal returns -1 and leaves the target alone, so the caller keeps its
-# stderr / file target. The body is compiled for CYRIUS_TARGET_LINUX only (x86_64
-# and aarch64 Linux), so a new target gets the refusal, not Linux's numbers.
+# stderr / file target. The body is compiled for CYRIUS_TARGET_LINUX only (x86_64,
+# aarch64 and riscv64 Linux), so a new target gets the refusal, not Linux's numbers.
 var _sk_udp_fd: i64 = 0 - 1;
 
 # sockaddr_in: { sin_family: u16, sin_port: u16, sin_addr: u32, zero: u64 } = 16 bytes
@@ -704,7 +704,7 @@ fn sakshi_clear_emit_hook(): i64 {
 # - "ts" is microseconds to the nanosecond on sakshi's clock, the reference
 #   clock's timeline (MONOTONIC_RAW on Linux), so two processes' traces line up.
 #   Viewers show it relative to the first record.
-# - "pid" / "tid" are getpid / gettid on Linux (x86_64, aarch64), so a log event
+# - "pid" / "tid" are getpid / gettid on Linux (every architecture), so a log event
 #   from another thread lands on its own track. Every other target writes 1 / 1;
 #   sakshi's span stack is single-threaded by contract, so that is one track.
 # - sakshi_log_kv's pair is the instant's "args".
@@ -823,7 +823,7 @@ fn sakshi_output_chrome_trace_close(): i64 {
     # parked, open and without its "]", for the next close or open.
     if (atomic_load(&_sk_chrome_busy) != 0) { return 0; }
     # The writers' _sk_chrome_failed stores come before their busy decrement;
-    # this orders the read after it on aarch64 too.
+    # this orders the read after it on aarch64 and riscv64 too.
     atomic_fence();
     if (_sk_chrome_failed < 2) { syscall(_SK_SYS_WRITE, pfd, "\n]\n", 3); }
     syscall(_SK_SYS_CLOSE, pfd);

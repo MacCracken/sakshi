@@ -6,7 +6,13 @@
 # we define just the syscalls sakshi actually uses.
 #
 # Numbers: x86_64 from `arch/x86/entry/syscalls/syscall_64.tbl`;
-# aarch64 from `include/uapi/asm-generic/unistd.h`.
+# aarch64 and riscv64 from `include/uapi/asm-generic/unistd.h`, riscv64's written
+# `1000 + N` (2.7.3): cyrius's riscv64 backend reads a number under 1000 as
+# x86_64's and translates it, and 1000 + N as riscv64's own N.
+#
+# An architecture no arm below names does not build: the table refuses it by
+# name (2.7.3). Until then it got no numbers, and the build stopped at the first
+# use, _SK_SYS_WRITE in output.cyr, far from the cause.
 #
 # v2.2.2 — closes the cross-build syscall-arity warnings reported on
 # `cyrius build --aarch64`. Pre-v2.2.2 the numbers were inlined as bare
@@ -55,11 +61,10 @@ const _SK_SYS_OPEN          = 2;
 const _SK_SYS_CLOSE         = 3;
 const _SK_SYS_SOCKET        = 41;
 const _SK_SYS_SENDTO        = 44;
-# nanosleep: the calibration window in clock.cyr _sk_clock_init (x86 only).
-# Routed to Sleep on Windows and to poll on x86 macOS.
+# nanosleep: the calibration window in clock.cyr _sk_clock_init (x86 and
+# riscv64). Routed to Sleep on Windows and to poll on x86 macOS.
 const _SK_SYS_NANOSLEEP     = 35;
-#endif
-
+#else
 #ifdef CYRIUS_ARCH_AARCH64
 # aarch64 has no `open` — use `openat(AT_FDCWD, path, flags, mode)`.
 const _SK_SYS_OPENAT        = 56;
@@ -68,10 +73,26 @@ const _SK_SYS_WRITE         = 64;
 const _SK_SYS_SOCKET        = 198;
 const _SK_SYS_SENDTO        = 206;
 const _SK_AT_FDCWD          = 0 - 100;
+#else
+#ifdef CYRIUS_ARCH_RISCV64
+# riscv64 has no `open` either.
+const _SK_SYS_OPENAT        = 1056;
+const _SK_SYS_CLOSE         = 1057;
+const _SK_SYS_WRITE         = 1064;
+const _SK_SYS_SOCKET        = 1198;
+const _SK_SYS_SENDTO        = 1206;
+const _SK_SYS_NANOSLEEP     = 1101;
+const _SK_AT_FDCWD          = 0 - 100;
+#else
+#ifndef CYRIUS_TARGET_CX
+#assert 0 == 1, "lib/sakshi.cyr has no arm for this architecture";
+#endif
+#endif
+#endif
 #endif
 
 # cyrius-x bytecode (cxvm). The cx driver predefines CYRIUS_TARGET_CX and NO
-# CYRIUS_ARCH_*, so neither arm above is taken there; until 2.5.9 no number
+# CYRIUS_ARCH_*, so no arm above is taken there; until 2.5.9 no number
 # but clock_gettime was defined on cx and any program that included sakshi
 # failed to compile for cx (cyrius issue 2026-10-11-sakshi-fold-has-no-cx-arm).
 # The .cyx guest ABI is x86_64-Linux numbered. cxvm serves these three with
@@ -88,8 +109,8 @@ const _SK_SYS_CLOSE         = 3;
 #endif
 
 # clock_gettime: the reference clock in clock.cyr _sk_clock_now_ns_raw, on every
-# target but AGNOS. ⚠ The x86_64 number on EVERY arch, aarch64 included:
-# cyrius's aarch64 ESYSXLAT translates 228 → 113 (the native number), macOS
+# target but AGNOS. ⚠ The x86_64 number on EVERY arch: cyrius's aarch64 and
+# riscv64 backends translate 228 → 113 (the native number of both), macOS
 # reroutes it on both Darwin backends (arm64 to libSystem _clock_gettime_nsec_np
 # through __got, EMACHO_CLOCK_ARM; x86_64, which has no __got, to BSD
 # gettimeofday, whose mach-time out-slot gives the ns, EMACHO_CLOCK_X86), and
@@ -100,8 +121,8 @@ const _SK_SYS_CLOCK_GETTIME = 228;
 
 # getpid / gettid: the "pid" and "tid" of a chrome trace's records (output.cyr,
 # 2.6.0). Linux only, native numbers on each arch, as lib/syscalls' Linux peers
-# issue them; CYRIUS_TARGET_LINUX is defined for x86_64 and aarch64 Linux and for
-# no other target. Every other target writes 1 / 1 and defines neither, a 2.6.0
+# issue them; CYRIUS_TARGET_LINUX is defined for x86_64, aarch64 and riscv64 Linux
+# and for no other target. Every other target writes 1 / 1 and defines neither, a 2.6.0
 # scope choice, not a toolchain limit: both Mach-O backends route these same
 # per-arch numbers (x86 39 -> 20 and 186 -> thread_selfid 372; arm64 172 -> 20
 # and 178 -> 372) but no lane can run them; PE routes neither but has
@@ -112,10 +133,18 @@ const _SK_SYS_CLOCK_GETTIME = 228;
 #ifdef CYRIUS_ARCH_X86
 const _SK_SYS_GETPID        = 39;
 const _SK_SYS_GETTID        = 186;
-#endif
+#else
 #ifdef CYRIUS_ARCH_AARCH64
 const _SK_SYS_GETPID        = 172;
 const _SK_SYS_GETTID        = 178;
+#else
+#ifdef CYRIUS_ARCH_RISCV64
+const _SK_SYS_GETPID        = 1172;
+const _SK_SYS_GETTID        = 1178;
+#else
+# None for another architecture: the table above has refused it.
+#endif
+#endif
 #endif
 #endif
 
@@ -147,7 +176,7 @@ const _SK_O_TRACE           = 525889;       # 0x80641
 #endif
 
 # open(path, flags, mode) — arity-stable wrapper. x86_64 Linux calls `open`;
-# aarch64 calls `openat(AT_FDCWD, path, flags, mode)`; agnos `open` is
+# aarch64 and riscv64 call `openat(AT_FDCWD, path, flags, mode)`; agnos `open` is
 # (name, namelen, flags) with AO_* bits (differ from Linux O_*), so compute the
 # byte length and remap the flags (mirrors lib/io.cyr file_open); cx calls
 # `open`, which cxvm translates (2.5.9; until then no arm matched cx and this
@@ -174,12 +203,20 @@ fn _sk_open(path, flags, mode): i64 {
     #ifndef CYRIUS_TARGET_AGNOS
     #ifdef CYRIUS_ARCH_X86
     return syscall(_SK_SYS_OPEN, path, flags, mode);
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     return syscall(_SK_SYS_OPENAT, _SK_AT_FDCWD, path, flags, mode);
-    #endif
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    return syscall(_SK_SYS_OPENAT, _SK_AT_FDCWD, path, flags, mode);
+    #else
     #ifdef CYRIUS_TARGET_CX
     return syscall(_SK_SYS_OPEN, path, flags, mode);
+    #else
+    #assert 0 == 1, "_sk_open has no arm for this architecture";
+    #endif
+    #endif
+    #endif
     #endif
     #endif
 }

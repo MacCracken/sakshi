@@ -10,7 +10,7 @@
 # reused descriptor or call address 0, and two threads calibrating at once could
 # leave every timestamp 10-14 s ahead of the reference.
 #
-# Linux only (x86_64 and aarch64, natively and under qemu-user): threads are
+# Linux only (x86_64, aarch64 and riscv64, natively and under qemu-user): threads are
 # real there. Elsewhere the body is fenced out and the file prints "0 passed,
 # 0 failed". lib/thread.cyr is not in cyrius.cyml's [deps] stdlib, so it is not
 # vendored into lib/ or pinned by cyrius.lock: the include resolves from the

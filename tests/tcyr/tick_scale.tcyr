@@ -1,0 +1,46 @@
+# Test: the tick-to-ns multiply, (ticks * scale) >> 32 over the full 128-bit
+# product, on every target (2.7.3).
+#
+# _sk_q32 and _sk_ticks_to_ns do it in asm on x86_64 and aarch64, and with mulh64
+# and shifts everywhere else. That last arm is riscv64's, and CI has no riscv64
+# lane, but cx takes the same one: until 2.7.3 no arm matched there and both
+# answered 0, so on cx eight of these ten rows failed.
+#
+# Each answer is exact, from a big-integer calculation. The scales are Q32
+# ns-per-tick, (10^9 << 32) / Hz, as _sk_clock_init computes them.
+
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/assert.cyr"
+include "lib/fnptr.cyr"
+
+include "src/lib.cyr"
+
+# The answer of both fns, _sk_ticks_to_ns without its offset. -1 when they differ.
+fn _ts_both(ticks, scale): i64 {
+    var saved_scale = _sk_tsc_scale;
+    var saved_offset = _sk_tsc_offset;
+    _sk_tsc_scale = scale;
+    _sk_tsc_offset = 0;
+    var a = _sk_ticks_to_ns(ticks);
+    _sk_tsc_scale = saved_scale;
+    _sk_tsc_offset = saved_offset;
+    if (a != _sk_q32(ticks, scale)) { return 0 - 1; }
+    return a;
+}
+
+test_group("ticks to ns: real counters");
+assert_eq((1000000000 << 32) / 24000000, 178956970666, "the scale of a 24 MHz counter is over 32 bits");
+assert_eq(_ts_both(960000000, 178956970666), 39999999999, "24 MHz (riscv64's Orange Pi RV2), 40 s");
+assert_eq(_ts_both(756864000000000, 178956970666), 31535999999882519, "24 MHz, a year");
+assert_eq(_ts_both(194400000000, 79536431407), 3599999999981, "54 MHz (a Raspberry Pi 4), an hour");
+assert_eq(_ts_both(100725984000000000, 1344698589), 31535999979925476, "3194 MHz (an x86 TSC), a year");
+
+test_group("ticks to ns: both halves of the product, unsigned");
+assert_eq(_ts_both(0xFFFFFFFF, 0xFFFFFFFF), 0xFFFFFFFE, "the low half alone");
+assert_eq(_ts_both(1 << 63, 1 << 31), 1 << 62, "ticks with the top bit set are not negative");
+assert_eq(_sk_q32(0 - 1, 1 << 32), 0 - 1, "2^64 - 1 ticks at 1 ns each");
+assert_eq(_ts_both(0x123456789ABCDEF0, 0x0FEDCBA987654321), 0xAD77D7422236D88F, "past 64 bits the low ones are kept");
+assert_eq(_ts_both(0, 178956970666), 0, "no ticks are 0 ns");
+
+var r = assert_summary();

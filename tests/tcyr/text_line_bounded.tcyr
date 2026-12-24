@@ -87,7 +87,7 @@ test_group("a line does not read past the page its bytes came from");
 # the end of the first half, exactly the room a 256-byte line has, and is given
 # as 8192 bytes long: a line that stops at its own room touches nothing after it.
 # 9 is mmap, 10 mprotect and 11 munmap: x86_64 numbers, which cyrius translates
-# on aarch64.
+# on aarch64 and riscv64.
 var tb_map = syscall(9, 0, 131072, 3, 0x22, 0 - 1, 0);
 assert_gt(tb_map, 0, "two halves of 64 KiB mapped");
 var tb_end = tb_map + 65536;

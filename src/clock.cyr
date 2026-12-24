@@ -1,8 +1,10 @@
 # clock.cyr — cycle-counter timestamps for sakshi
 #
 # Reads the host's cycle counter directly without going through the kernel:
-# x86_64: `rdtsc`. aarch64: `mrs cntvct_el0`. cx has no
-# counter and reads the reference clock instead (see _sk_clock_init).
+# x86_64: `rdtsc`. aarch64: `mrs cntvct_el0`. riscv64 (2.7.3): `rdtime`. cx has no
+# counter and reads the reference clock instead (see _sk_clock_init). An
+# architecture with no arm here does not build: each fn that needs one refuses it
+# by name.
 #
 # Public-internal API:
 #   _sk_now_ticks()        → i64    raw cycle counter
@@ -18,8 +20,8 @@
 # exactly as a host whose calibration failed does. Until 2.6.0 that host exited
 # with status 1 from inside its first log call (see _sk_clock_init).
 #
-# Inline asm follows the local-store pattern (writes only to [rbp-N] / [x29-N])
-# to stay clear of the cyrius include-boundary store bug.
+# Inline asm follows the local-store pattern (writes only to [rbp-N] / [x29-N] /
+# [s0-N]) to stay clear of the cyrius include-boundary store bug.
 
 # Calibrated TSC frequency (Hz). Zero until _sk_clock_init() runs.
 var _sk_tsc_freq_hz: i64 = 0;
@@ -65,27 +67,44 @@ var _sk_clock_init_done: i64 = 0;
 var _sk_tsc_offset: i64 = 0;
 
 # Read the cycle counter. Returns raw ticks; convert with _sk_ticks_to_ns.
+# riscv64's `rdtime` reads the time CSR, which counts at one constant rate and is
+# the same clock on every hart (the ISA's rule; Linux's own clock_gettime reads it).
+# Not `rdcycle`: its rate moves with the core's frequency, and on Linux it ends the
+# program with SIGILL.
 fn _sk_now_ticks(): i64 {
-    var ticks: i64 = 0;
+    var ret = 0;
     #ifdef CYRIUS_ARCH_X86
     asm {
-        # Frame: [rbp-8]=ticks
+        # Frame: [rbp-8]=ret
         # rdtsc puts the 64-bit counter in edx:eax. Combine into rax.
         0x0F; 0x31;                    # rdtsc
         0x48; 0xC1; 0xE2; 0x20;        # shl rdx, 32
         0x48; 0x09; 0xD0;              # or rax, rdx
-        0x48; 0x89; 0x45; 0xF8;        # mov [rbp-8], rax  ; ticks
+        0x48; 0x89; 0x45; 0xF8;        # mov [rbp-8], rax  ; ret
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
-        # Frame: [x29-8]=ticks
+        # Frame: [x29-8]=ret
         # CNTVCT_EL0 is architectural in ARMv8.0-A — no feature check needed.
         0x40; 0xE0; 0x3B; 0xD5;        # mrs x0, cntvct_el0
         0xA0; 0x83; 0x1F; 0xF8;        # stur x0, [x29, #-8]
     }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    asm {
+        # Frame: [s0-8]=ret
+        0x73; 0x25; 0x10; 0xC0;        # rdtime a0
+        0x23; 0x3C; 0xA4; 0xFE;        # sd a0, -8(s0)
+    }
+    #else
+    #ifndef CYRIUS_TARGET_CX
+    #assert 0 == 1, "_sk_now_ticks has no arm for this architecture";
     #endif
-    return ticks;
+    #endif
+    #endif
+    #endif
+    return ret;
 }
 
 # aarch64 only: read CNTFRQ_EL0 (timer frequency in Hz). Architectural —
@@ -98,6 +117,10 @@ fn _sk_aarch64_cntfrq(): i64 {
         0x00; 0xE0; 0x3B; 0xD5;        # mrs x0, cntfrq_el0
         0xA0; 0x83; 0x1F; 0xF8;        # stur x0, [x29, #-8]
     }
+    #else
+    #ifndef CYRIUS_ARCH_X86
+    # aarch64's register: _sk_clock_init reads it on no other architecture.
+    #endif
     #endif
     return freq;
 }
@@ -115,6 +138,8 @@ fn _sk_cpuid_max_ext(): i64 {
         0x5B;                          # pop rbx
         0x48; 0x89; 0x45; 0xF8;        # mov [rbp-8], rax (cpuid zero-extends eax)
     }
+    #else
+    # x86's instruction. Elsewhere 0: no extended leaf is answered.
     #endif
     return result;
 }
@@ -145,6 +170,8 @@ fn _sk_cpuid_invariant_tsc(): i64 {
         0x48; 0x89; 0x55; 0xF8;        # mov [rbp-8], rdx  (raw EDX; the rule reads bit 8)
     }
     return _sk_invariant_tsc_rule(_sk_cpuid_max_ext(), result);
+    #else
+    # x86's question. Elsewhere 0, and _sk_clock_init does not ask.
     #endif
     return 0;
 }
@@ -342,10 +369,11 @@ fn _sk_clock_freq_hz(dt, dn): i64 {
     return 0;
 }
 
-# One-shot init: on x86, check for an invariant TSC, then calibrate freq with
-# a 10 ms nanosleep window. Stores _sk_tsc_freq_hz, then installs _sk_tsc_scale
-# and the anchor pair together through _sk_clock_install. With no invariant TSC
-# nothing is installed and _sk_now_ns reads the reference clock.
+# One-shot init: find the counter's frequency, then install _sk_tsc_scale and the
+# anchor pair together through _sk_clock_install. aarch64 reads the frequency from
+# a register. x86, which checks for an invariant TSC first, and riscv64 measure it
+# with a 10 ms nanosleep window. With no invariant TSC nothing is installed and
+# _sk_now_ns reads the reference clock.
 # Idempotent — early-returns if already initialized.
 fn _sk_clock_init(): i64 {
     if (_sk_clock_init_done != 0) { return 0; }
@@ -373,6 +401,14 @@ fn _sk_clock_init(): i64 {
     var anchor_ticks = 0;
     var anchor_ns = 0;
 
+    #ifdef CYRIUS_ARCH_AARCH64
+    # CNTFRQ_EL0 is architectural — read directly, no calibration needed.
+    _sk_tsc_freq_hz = _sk_aarch64_cntfrq();
+    # No window to borrow a sample from, so take one — the only reference reads
+    # aarch64 init makes (clock_gettime, translated 228 → 113).
+    _sk_clock_sample(&anchor_ticks, &anchor_ns);
+    #else
+    #ifndef CYRIUS_TARGET_CX
     #ifdef CYRIUS_ARCH_X86
     # No invariant TSC: the counter's rate can change with the core's frequency
     # or stop in deep C-states, so no calibration would hold. Install nothing.
@@ -387,7 +423,17 @@ fn _sk_clock_init(): i64 {
     # without +invtsc clear the bit. Reported by vani 1.3.1, which called sakshi
     # privates to dodge it. Issue 2026-12-06-first-event-exits-without-invariant-tsc.
     if (_sk_cpuid_invariant_tsc() == 0) { return 0; }
+    #else
+    #ifdef CYRIUS_ARCH_RISCV64
+    # Nothing to ask: the time CSR's rate is constant by the ISA. No register says
+    # what it is (24 MHz on an Orange Pi RV2), so it is measured, as x86's is.
+    #else
+    #assert 0 == 1, "_sk_clock_init has no arm for this architecture";
+    #endif
+    #endif
 
+    # The calibration window, for x86 and riscv64.
+    #
     # nanosleep(10 ms). timespec is { tv_sec, tv_nsec } — two i64 = 16 bytes.
     # var[N] is byte-sized in cyrius, so this must be [16], not [2]: a [2]
     # reserves only 8 bytes and the tv_nsec store at +8 would land in the
@@ -433,16 +479,9 @@ fn _sk_clock_init(): i64 {
         attempts = attempts + 1;
     }
     #endif
-
-    #ifdef CYRIUS_ARCH_AARCH64
-    # CNTFRQ_EL0 is architectural — read directly, no calibration needed.
-    _sk_tsc_freq_hz = _sk_aarch64_cntfrq();
-    # No window to borrow a sample from, so take one — the only reference reads
-    # aarch64 init makes (clock_gettime, translated 228 → 113).
-    _sk_clock_sample(&anchor_ticks, &anchor_ns);
     #endif
 
-    # cx (cyrius-x bytecode, cxvm) takes neither arm: it predefines no
+    # cx (cyrius-x bytecode, cxvm) takes no arm above: it predefines no
     # CYRIUS_ARCH_*, the guest has no cycle counter (_sk_now_ticks answers 0)
     # and no nanosleep it can issue (cxvm answers 35 with -38 since cyrius
     # 6.7.14; its own sleep, should one be needed, is poll(NULL, 0, ms) since
@@ -477,9 +516,9 @@ fn _sk_clock_init(): i64 {
 # (_sk_tsc_scale == 0 — also the state a failed calibration leaves) and anchors
 # on the reference outright.
 #
-# `ns <= 0` means the reference read failed. x86 cannot get here that way — its
-# window needs dn > 0 to produce a frequency at all — so this is aarch64: count
-# from the counter's own origin (offset 0), as before 2.5.4. That is still
+# `ns <= 0` means the reference read failed. x86 and riscv64 cannot get here that
+# way — their window needs dn > 0 to produce a frequency at all — so this is
+# aarch64: count from the counter's own origin (offset 0), as before 2.5.4. That is still
 # identical in every process on the host, because CNTFRQ_EL0 is architectural
 # and is not calibrated per process.
 #
@@ -488,10 +527,11 @@ fn _sk_clock_init(): i64 {
 # them got counter time since the counter's origin, seconds ahead of the
 # reference, and a second install racing the first took that as the clock it
 # must never step back from. Readers gate on the scale (_sk_now_ns), so a
-# reader that sees it on x86 sees the offset written before it. aarch64 orders
-# the two stores (the fence) but not a reader's two loads, so one timestamp
-# taken at the instant the first calibration lands can still be off; calling
-# sakshi_clock_init before starting threads takes that instant out of their way.
+# reader that sees it on x86 sees the offset written before it. aarch64 and
+# riscv64 order the two stores (the fence) but not a reader's two loads, so one
+# timestamp taken at the instant the first calibration lands can still be off;
+# calling sakshi_clock_init before starting threads takes that instant out of
+# their way.
 fn _sk_clock_install(scale, ticks, ns): i64 {
     var old_scale = _sk_tsc_scale;
     var held: i64 = 0;
@@ -513,6 +553,11 @@ fn _sk_clock_install(scale, ticks, ns): i64 {
 
 # (ticks * scale) >> 32: _sk_ticks_to_ns's multiply at a scale not yet
 # installed, without the offset. The same asm and frame layout.
+#
+# The last arm needs no asm and is right on every target: mulh64 is the unsigned
+# high half, `*` keeps the low 64 bits, `<<` drops what leaves the word and `>>` is
+# logical. riscv64 takes it, and cx, where no arm matched and the answer was 0
+# until 2.7.3 (nothing on cx installs a scale, so nothing asked).
 fn _sk_q32(ticks, scale): i64 {
     var ret: i64 = 0;
     #ifdef CYRIUS_ARCH_X86
@@ -524,7 +569,7 @@ fn _sk_q32(ticks, scale): i64 {
         0x48; 0x0F; 0xAC; 0xD0; 0x20;  # shrd rax, rdx, 32    ; rax = (rdx:rax) >> 32
         0x48; 0x89; 0x45; 0xE8;        # mov [rbp-24], rax    ; ret
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         # Frame: [x29-8]=ticks, [x29-16]=scale, [x29-24]=ret
@@ -535,13 +580,16 @@ fn _sk_q32(ticks, scale): i64 {
         0x64; 0x80; 0xC2; 0x93;        # extr  x4, x3, x2, #32 ; (x3:x2) >> 32
         0xA4; 0x83; 0x1E; 0xF8;        # stur  x4, [x29, #-24] ; ret
     }
+    #else
+    ret = (mulh64(ticks, scale) << 32) | ((ticks * scale) >> 32);
+    #endif
     #endif
     return ret;
 }
 
 # Monotonic nanoseconds — drop-in replacement for the v2.1.x clock_gettime
-# implementation. Lazy first-call init; subsequent calls are rdtsc + mul-shift,
-# no syscall. Since 2.5.4 the value is on the reference clock's timeline
+# implementation. Lazy first-call init; subsequent calls are a counter read and a
+# mul-shift, no syscall. Since 2.5.4 the value is on the reference clock's timeline
 # (_sk_clock_now_ns_raw — MONOTONIC_RAW on Linux, as in v2.1.x), anchored at
 # calibration; the counter supplies only the time since the anchor. 2.2.0-2.5.3
 # counted from the counter's own origin instead — see _sk_tsc_offset for why that
@@ -576,7 +624,7 @@ fn _sk_now_ns(): i64 {
 
 # Which clock sakshi's timestamps come from: sakshi_clock_init's answer (2.6.0).
 enum SkClockSource {
-    # The calibrated cycle counter (rdtsc / cntvct_el0), anchored to the
+    # The calibrated cycle counter (rdtsc / cntvct_el0 / rdtime), anchored to the
     # reference clock. No syscall per event.
     SK_CLOCK_COUNTER   = 0;
     # The platform's monotonic clock, read with a syscall on every event. By
@@ -588,9 +636,9 @@ enum SkClockSource {
 # Set the clock up now, not inside the first event, and say which clock is in
 # force: SK_CLOCK_COUNTER (0) or SK_CLOCK_REFERENCE (1).
 #
-# The setup is otherwise lazy, run by the first event a program logs. On x86
-# that is a 10 ms calibration window, retried up to 8 times (10-80 ms), paid
-# wherever the first event lands: an audio thread's XRUN report, a request's
+# The setup is otherwise lazy, run by the first event a program logs. On x86 and
+# riscv64 that is a 10 ms calibration window, retried up to 8 times (10-80 ms),
+# paid wherever the first event lands: an audio thread's XRUN report, a request's
 # first error. Call this at startup to pay it there instead, and to report a
 # host that has no usable counter (SK_CLOCK_REFERENCE).
 #
@@ -599,7 +647,8 @@ enum SkClockSource {
 # safe when several threads' first events coincide (one thread runs it, the
 # others read the reference clock meanwhile), but a program that logs from
 # several threads should still call this before starting them: see
-# _sk_clock_install for the one aarch64 timestamp that can otherwise be off.
+# _sk_clock_install for the one timestamp that can otherwise be off, on aarch64 and
+# riscv64.
 # Issue 2026-12-06-first-event-exits-without-invariant-tsc: vani 1.3.1 called
 # the privates _sk_cpuid_invariant_tsc and _sk_clock_init to get both.
 fn sakshi_clock_init(): i64 {
@@ -629,7 +678,7 @@ fn sakshi_clock_init(): i64 {
 # That offset is scale error times time since the last calibration: the x86_64
 # window measures the counter to ~20 ppm (1 sd, Linux), i.e. up to ~0.1 s/hour.
 #
-# Cost is a range, not a fixed 10 ms. x86_64: the calibration window retries
+# Cost is a range, not a fixed 10 ms. x86_64, riscv64: the calibration window retries
 # until one gives a frequency, meaning the reference clock advanced across it and
 # it took between 5 ms and 1 s. A caller stopped or descheduled mid-window, or
 # whose sleep a signal cut short, therefore measures again. Up to 8 attempts of one nanosleep plus two 5-read reference
@@ -670,7 +719,7 @@ fn _sk_ticks_to_ns(ticks): i64 {
         0x48; 0x0F; 0xAC; 0xD0; 0x20;  # shrd rax, rdx, 32    ; rax = (rdx:rax) >> 32
         0x48; 0x89; 0x45; 0xE8;        # mov [rbp-24], rax    ; ret
     }
-    #endif
+    #else
     #ifdef CYRIUS_ARCH_AARCH64
     asm {
         # Frame: [x29-8]=ticks, [x29-16]=scale, [x29-24]=ret
@@ -681,6 +730,9 @@ fn _sk_ticks_to_ns(ticks): i64 {
         0x64; 0x80; 0xC2; 0x93;        # extr  x4, x3, x2, #32 ; (x3:x2) >> 32
         0xA4; 0x83; 0x1E; 0xF8;        # stur  x4, [x29, #-24] ; ret
     }
+    #else
+    ret = (mulh64(ticks, scale) << 32) | ((ticks * scale) >> 32);
+    #endif
     #endif
     return ret + _sk_tsc_offset;
 }

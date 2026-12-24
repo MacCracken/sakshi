@@ -25,6 +25,9 @@
 #   cx (2.5.9): build-cx, built with cycc_cx and run on cxvm (check.sh cx).
 #   AGNOS: compile-only, `cyrius build --agnos` in the build job (check.sh
 #     xcompile), after a probe that proves --agnos selects this block.
+#   riscv64 Linux (2.7.3): no CI lane runs it yet (docs/development/roadmap.md).
+#     check.sh xcompile holds its rows: it gives the riscv64 arms and rows
+#     x86_64's name and compiles them, and runs nothing.
 #   macOS has no block of its own. The build job's compile-only Mach-O builds,
 #     CYRIUS_MACHO=1 and CYRIUS_MACHO_ARM=1 --aarch64 (check.sh xcompile), take
 #     the x86_64 and the aarch64 rows. macOS defines no getpid / gettid name.
@@ -62,12 +65,22 @@ include "src/lib.cyr"
 #assert _SK_SYS_SENDTO == 206, "aarch64 sendto"
 #assert _SK_AT_FDCWD == 0 - 100, "aarch64 AT_FDCWD"
 #endif
+#ifdef CYRIUS_ARCH_RISCV64
+# 1000 + N is riscv64's own number N.
+#assert _SK_SYS_OPENAT == 1056, "riscv64 openat"
+#assert _SK_SYS_CLOSE == 1057, "riscv64 close"
+#assert _SK_SYS_WRITE == 1064, "riscv64 write"
+#assert _SK_SYS_SOCKET == 1198, "riscv64 socket"
+#assert _SK_SYS_SENDTO == 1206, "riscv64 sendto"
+#assert _SK_SYS_NANOSLEEP == 1101, "riscv64 nanosleep"
+#assert _SK_AT_FDCWD == 0 - 100, "riscv64 AT_FDCWD"
+#endif
 #ifdef CYRIUS_TARGET_CX
 #assert _SK_SYS_WRITE == 1, "cx write"
 #assert _SK_SYS_OPEN == 2, "cx open"
 #assert _SK_SYS_CLOSE == 3, "cx close"
 #endif
-# The x86_64 number on every arch: aarch64 renumbers it at run time.
+# The x86_64 number on every arch: aarch64 and riscv64 renumber it.
 #assert _SK_SYS_CLOCK_GETTIME == 228, "clock_gettime"
 #endif
 
@@ -80,6 +93,10 @@ include "src/lib.cyr"
 #ifdef CYRIUS_ARCH_AARCH64
 #assert _SK_SYS_GETPID == 172, "aarch64 getpid"
 #assert _SK_SYS_GETTID == 178, "aarch64 gettid"
+#endif
+#ifdef CYRIUS_ARCH_RISCV64
+#assert _SK_SYS_GETPID == 1172, "riscv64 getpid"
+#assert _SK_SYS_GETTID == 1178, "riscv64 gettid"
 #endif
 #endif
 

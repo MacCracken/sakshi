@@ -151,12 +151,15 @@ jobs:
         # `cyrius fuzz` itself fails on an empty corpus.
         run: sh scripts/check.sh fuzz
 
-      - name: Compile-only targets (AGNOS, Mach-O x86_64, Mach-O arm64)
+      - name: Compile-only targets (AGNOS, Mach-O x86_64, Mach-O arm64, the riscv64 arms)
         # CI can run none of these, so syscall_consts.tcyr's #assert rows are
         # compiled for each (2.6.1): `cyrius build --agnos`, after a probe that
         # proves --agnos defines CYRIUS_TARGET_AGNOS; CYRIUS_MACHO=1; and
         # CYRIUS_MACHO_ARM=1 --aarch64, each output checked with `file`. A
-        # warning on sakshi's own sources fails it, as on the PE lane.
+        # warning on sakshi's own sources fails it, as on the PE lane. Then the
+        # riscv64 arms, compiled by the x86_64 compiler until a cyrius release
+        # has a riscv64 one, and a build for an architecture sakshi has no arm
+        # for, which must fail and name each place that needs one (2.7.3).
         run: sh scripts/check.sh xcompile
 
       - name: Bench (a trend, never a gate)

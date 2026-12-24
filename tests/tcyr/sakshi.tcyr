@@ -2004,7 +2004,7 @@ sakshi_set_output_fd(2);
 # calibration-failure group uses it on every target.
 var anc_tol = 1000000;
 
-# The next three groups test the cycle counter (rdtsc / cntvct_el0) and its
+# The next three groups test the cycle counter (rdtsc / cntvct_el0 / rdtime) and its
 # calibration, on a host with a counter sakshi trusts. cx has none
 # (src/clock.cyr _sk_clock_init), so they are not built for cx; its own clock
 # group follows them (2.5.9). An x86 host without an invariant TSC (QEMU TCG
@@ -2023,10 +2023,14 @@ cl_counter = 0;
 #endif
 # The slowest counter each arch has: an invariant TSC runs at the CPU's base
 # clock, but CNTFRQ_EL0 is whatever the board's timer runs at (54 MHz on a
-# Raspberry Pi 4, 1 GHz from ARMv8.6). Until 2.7.2 both arches were held to 500 MHz
-# and two rows failed on that board; qemu-aarch64 reports a rate that passes.
+# Raspberry Pi 4, 1 GHz from ARMv8.6), and so is riscv64's time CSR (24 MHz on an
+# Orange Pi RV2). Until 2.7.2 both arches were held to 500 MHz and two rows failed
+# on the Raspberry Pi; qemu-aarch64 and qemu-riscv64 report a rate that passes.
 var cl_min_hz = 500000000;
 #ifdef CYRIUS_ARCH_AARCH64
+cl_min_hz = 1000000;
+#endif
+#ifdef CYRIUS_ARCH_RISCV64
 cl_min_hz = 1000000;
 #endif
 #ifndef CYRIUS_TARGET_CX
@@ -2038,7 +2042,7 @@ if (cl_counter == 1) {
 
     # _sk_clock_init runs lazily on first _sk_now_ns; the trace/span calls above
     # have already triggered it. Both freq + scale must be populated.
-    assert_gt(_sk_tsc_freq_hz, cl_min_hz, "freq > the arch's slowest counter (500 MHz TSC, 1 MHz CNTFRQ_EL0)");
+    assert_gt(_sk_tsc_freq_hz, cl_min_hz, "freq > the arch's slowest counter (500 MHz TSC, 1 MHz elsewhere)");
     assert_lt(_sk_tsc_freq_hz, 10000000000, "freq < 10 GHz");
     assert_gt(_sk_tsc_scale, 0, "Q32 scale set");
     assert_eq(sakshi_clock_init(), SK_CLOCK_COUNTER, "sakshi_clock_init names the counter");
@@ -2063,8 +2067,8 @@ if (cl_counter == 1) {
     # tried again, up to 5 times.
     # The nanosleep number is a literal 35: it must fold at compile time, as a
     # literal or a const does (a `var` defeats the macOS/Windows reroute, cyrius
-    # issue 2026-06-16), and src/syscalls.cyr's const _SK_SYS_NANOSLEEP exists on
-    # x86 only, while 35 is renumbered on aarch64 too. nap is the 16-byte
+    # issue 2026-06-16), and src/syscalls.cyr has no _SK_SYS_NANOSLEEP on
+    # aarch64, while 35 is renumbered on aarch64 and riscv64 too. nap is the 16-byte
     # {tv_sec, tv_nsec} timespec: `u8[16]` is 16 bytes, where a bare top-level
     # `var nap[16]` was 16 8-byte slots.
     var nap: u8[16];

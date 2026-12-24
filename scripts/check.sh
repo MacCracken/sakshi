@@ -301,7 +301,7 @@ gate_xcompile() {
     xc_dir=build/xcompile
     xc_src=tests/tcyr/syscall_consts.tcyr
     mkdir -p "$xc_dir"
-    # Compile-only: CI has no AGNOS or macOS runner. syscall_consts.tcyr's
+    # Compile-only: CI has no AGNOS, macOS or riscv64 runner. syscall_consts.tcyr's
     # #assert rows are the test, and they must compile for each target.
     # --agnos is env-injected. This probe does not compile unless it defines
     # CYRIUS_TARGET_AGNOS, which proves the AGNOS #assert block, not the Linux
@@ -317,6 +317,31 @@ gate_xcompile() {
     gated "$xc_dir/macho-arm.log" env CYRIUS_MACHO_ARM=1 "$CYRIUS" build --aarch64 "$xc_src" "$xc_dir/syscall_consts.macho-arm" || exit 1
     file "$xc_dir/syscall_consts.macho-arm" | grep -q 'Mach-O 64-bit arm64' || { err "CYRIUS_MACHO_ARM=1 did not produce an arm64 Mach-O"; exit 1; }
     echo "xcompile: syscall_consts.tcyr compiles for AGNOS, Mach-O x86_64 and Mach-O arm64"
+    # An architecture sakshi has no arm for (2.7.3). The bundle with x86_64's arms
+    # under a name nothing defines: this compiler is then one no arm knows. The
+    # build must fail and name each place that needs an arm. Until 2.7.3 it said
+    # only that _SK_SYS_WRITE was undefined.
+    sed 's/CYRIUS_ARCH_X86$/CYRIUS_ARCH_NONE/' dist/sakshi.cyr > "$xc_dir/no_arch.cyr"
+    if "$CYRIUS" build --no-deps "$xc_dir/no_arch.cyr" "$xc_dir/no_arch" > "$xc_dir/no_arch.log" 2>&1; then
+        err "the bundle builds for an architecture it has no arm for"
+        exit 1
+    fi
+    for xc_fn in lib/sakshi.cyr _sk_open _sk_now_ticks _sk_clock_init; do
+        grep -q "#assert failed: $xc_fn has no arm for this architecture" "$xc_dir/no_arch.log" || {
+            cat "$xc_dir/no_arch.log"
+            err "$xc_fn does not refuse an architecture it has no arm for"
+            exit 1
+        }
+    done
+    echo "xcompile: an architecture with no arm is refused by name"
+    # riscv64's arms (2.7.3), compiled and never run: no cyrius release has a
+    # riscv64 compiler yet. They get x86_64's name, in the bundle and in
+    # syscall_consts.tcyr, so its #assert rows hold their numbers.
+    xc_rv='s/CYRIUS_ARCH_X86$/CYRIUS_ARCH_NONE/; s/CYRIUS_ARCH_RISCV64$/CYRIUS_ARCH_X86/'
+    sed "$xc_rv" dist/sakshi.cyr > "$xc_dir/riscv64_arms.cyr"
+    sed "$xc_rv; s|\"src/lib.cyr\"|\"$xc_dir/riscv64_arms.cyr\"|" "$xc_src" > "$xc_dir/riscv64_arms.tcyr"
+    gated "$xc_dir/riscv64.log" "$CYRIUS" build "$xc_dir/riscv64_arms.tcyr" "$xc_dir/riscv64_arms" || exit 1
+    echo "xcompile: the riscv64 arms compile, with their numbers"
 }
 
 gate_security() {
