@@ -344,20 +344,23 @@ gate_xcompile() {
     echo "xcompile: the riscv64 arms compile, with their numbers"
 }
 
-gate_security() {
-    # Static scan of src/, no toolchain needed. Proven to fail before it was
-    # trusted (2.6.1): each rule was run against a scratch src/ with one
-    # violation added, and exits 1 on it. Comment lines ('#' then a non-letter)
-    # are skipped; directives (#ifdef, #define, #assert) are scanned as code.
-    # The #assert rows in tests/tcyr/syscall_consts.tcyr pin each name's
-    # number per target; this pins which names exist.
-    allow=$(printf '%s' "$SYSCALL_ALLOW" | tr ' ' '|')
-    sec_fail=0
-    if ! awk -v allow="$allow" '
+# sec_scan FILE...: the security gate's rules 1 to 4, line by line. Names each
+# violation and returns 1 when there is one.
+sec_scan() {
+    awk -v allow="$(printf '%s' "$SYSCALL_ALLOW" | tr ' ' '|')" '
         function report(rule) {
             printf "%s:%d: %s\n    %s\n", FILENAME, FNR, rule, $0
             bad = 1
         }
+        # The value of a number in hex (upper case) or decimal, -1 for any other token.
+        function num(t,   i, v) {
+            if (t ~ /^[0-9]+$/) return t + 0
+            if (t !~ /^0X[0-9A-F]+$/) return -1
+            v = 0
+            for (i = 3; i <= length(t); i++) v = v * 16 + index("0123456789ABCDEF", substr(t, i, 1)) - 1
+            return v
+        }
+        FNR == 1 { b1 = b2 = b3 = b4 = -1; prev = "" }
         /^[ \t]*#([^a-z]|$)/ { next }
         {
             # 1. syscall() takes an allowlisted _SK_SYS_ name as its number:
@@ -390,21 +393,89 @@ gate_security() {
             if ($0 ~ /"\/etc\//)
                 report("hardcoded /etc path")
             # 4. No syscall instruction in inline asm, where rule 1 cannot see
-            #    it: x86 syscall (0F 05), sysenter (0F 34), int 0x80 (CD 80),
-            #    aarch64 svc #0 (01 00 00 D4), riscv64 ecall (73 00 00 00), or
-            #    any of them as a mnemonic (2.7.3).
+            #    it: x86 syscall (0F 05), sysenter (0F 34) and int 0x80 (CD 80),
+            #    aarch64 svc with any number (01 00 00 D4 is svc #0), riscv64
+            #    ecall (73 00 00 00), or a mnemonic of one. It is read by token,
+            #    as cyrius reads asm: a ";" is optional there, and a line may end
+            #    between two bytes (2.7.3). b1 to b4 are the last four tokens, as
+            #    numbers.
             u = toupper($0)
+            gsub(/"[^"]*"/, "", u)
             sub(/#.*$/, "", u)
-            if (u ~ /0X0F;[ \t]*0X(05|34)([^0-9A-F]|$)/ || u ~ /0XCD;[ \t]*0X80([^0-9A-F]|$)/ ||
-                u ~ /0X01;[ \t]*0X00;[ \t]*0X00;[ \t]*0XD4([^0-9A-F]|$)/ ||
-                u ~ /0X73;[ \t]*0X00;[ \t]*0X00;[ \t]*0X00([^0-9A-F]|$)/ ||
-                u ~ /(^|[ \t{;])(SYSCALL|SYSENTER|INT[ \t]+[0-9A-FX]+|SVC|ECALL)[ \t]*;/)
-                report("a syscall instruction in inline asm")
+            gsub(/;/, " ", u)
+            gsub(/[{}]/, " & ", u)
+            n = split(u, w)
+            for (i = 1; i <= n; i++) {
+                b1 = b2; b2 = b3; b3 = b4; b4 = num(w[i])
+                if (w[i] ~ /^(SYSENTER|SVC|ECALL)$/ || (prev == "INT" && b4 >= 0) ||
+                    (prev == "SYSCALL" && w[i] !~ /^\(/) ||
+                    (b3 == 15 && (b4 == 5 || b4 == 52)) || (b3 == 205 && b4 == 128) ||
+                    (b1 % 32 == 1 && b2 >= 0 && b3 >= 0 && b3 < 32 && b4 == 212) ||
+                    (b1 == 115 && b2 == 0 && b3 == 0 && b4 == 0))
+                    report("a syscall instruction in inline asm")
+                prev = w[i]
+            }
         }
         END { exit bad }
-    ' src/*.cyr; then
-        sec_fail=1
-    fi
+    ' "$@"
+}
+
+# Syscall instructions rule 4 must see, one per line, as they stand between the
+# braces of an asm block (\n is a new line). cyrius compiles every one.
+SEC_PLANTS='ecall;
+ecall
+ecall nop
+nop ecall
+\n        ecall\n
+0x73; 0x00; 0x00; 0x00;
+0x73 0x00 0x00 0x00
+0x73; 0; 0; 0;
+0x73;\n        0x00;\n        0x00;\n        0x00;
+svc;
+svc
+svc 0;
+svc #0;\n
+svc ret
+0x01; 0x00; 0x00; 0xD4;
+0x01; 0x10; 0x00; 0xD4;
+0x01 0x00 0x00 0xD4
+int 0x80;
+int 0x80
+int 128;
+int 0x80 nop
+int\n        0x80;
+0xCD; 0x80;
+0xCD 0x80
+0x0F; 0x05;
+0x0f; 0x05
+0x0F 0x05
+0x0F;\n        0x05;
+15; 5;
+0x0F; 0x34;'
+
+gate_security() {
+    # Static scan of src/, no toolchain needed. Proven to fail before it was
+    # trusted (2.6.1): each rule was run against a scratch src/ with one
+    # violation added, and exits 1 on it. Comment lines ('#' then a non-letter)
+    # are skipped; directives (#ifdef, #define, #assert) are scanned as code.
+    # The #assert rows in tests/tcyr/syscall_consts.tcyr pin each name's
+    # number per target; this pins which names exist.
+    sec_fail=0
+    sec_scan src/*.cyr || sec_fail=1
+    # Rule 4 against its plants. src/ is the other half of this test: its own
+    # asm (rdtsc, cpuid, mrs, rdtime, shrd, mul) must stay clean.
+    mkdir -p build/security
+    sec_n=0
+    while IFS= read -r sec_form; do
+        printf 'fn f() {\n    asm {%b}\n}\n' "$sec_form" > build/security/planted.cyr
+        sec_n=$((sec_n + 1))
+        if ! sec_scan build/security/planted.cyr | grep -q 'a syscall instruction in inline asm'; then
+            err "the scan does not see a syscall instruction: asm {$sec_form}"
+            sec_fail=1
+        fi
+    done << EOF
+$SEC_PLANTS
+EOF
     # 5. src/ includes its own modules and exactly the two stdlib leaves the
     #    bundle requires, nothing else.
     inc=$(grep -hE '^[[:space:]]*include[[:space:]]' src/*.cyr | sed 's/^[[:space:]]*include[[:space:]]*"\([^"]*\)".*$/\1/' | LC_ALL=C sort -u)
@@ -424,7 +495,7 @@ gate_security() {
         err "security scan failed (above)"
         exit 1
     fi
-    echo "security scan: clean (syscalls: $SYSCALL_ALLOW; stdlib: $STDLIB_ALLOW)"
+    echo "security scan: clean, and sees $sec_n planted syscall instructions (syscalls: $SYSCALL_ALLOW; stdlib: $STDLIB_ALLOW)"
 }
 
 gate_provides() {
