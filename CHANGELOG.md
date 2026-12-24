@@ -47,6 +47,9 @@ AGNOS changes by a byte.
 
 - `tests/tcyr/tick_scale.tcyr` is new: 10 exact rows of the multiply, on every target. On 2.7.2 eight are red on cx.
 - `tests/tcyr/syscall_consts.tcyr` pins riscv64's numbers, and `sakshi.tcyr` allows its counter 1 MHz, as aarch64's.
+- `tests/tcyr/threads.tcyr` finishes a trace that its close left parked before it judges the file. A close waits a bounded
+  time for the writers already in, and a busy machine can keep one off its CPU for longer: about one run in ten under
+  qemu-aarch64 on four CPUs, with 2.7.2 as with this release. No code changed for it.
 - **CI has no riscv64 lane yet**, because no cyrius release has the compiler. Until one does, `scripts/check.sh xcompile`
   compiles the riscv64 arms with the x86_64 compiler and checks their numbers. It also builds the bundle for an
   architecture with no arm and expects the four refusals. The roadmap has the lane.

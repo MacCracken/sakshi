@@ -87,6 +87,15 @@ fn _tt_read(path): i64 {
     return tt_len;
 }
 
+# Finish a trace whose close did not. A close waits a bounded time for the
+# writers already in; past it the trace is parked, open and without its "]",
+# and the next close finishes it (src/output.cyr's header). A writer that a busy
+# machine keeps off its CPU for that long is enough: GitHub's runner under
+# qemu-aarch64 on 2026-12-24, and 4 runs of 43 here on four CPUs. So call this
+# once the writers are done, before the file is judged. With no trace open or
+# parked it does nothing.
+fn _tt_finish(): i64 { return sakshi_output_chrome_trace_close(); }
+
 # Occurrences of the NUL-terminated needle in the file read back.
 fn _tt_count(needle): i64 {
     var nlen = strlen(needle);
@@ -511,6 +520,7 @@ while (cr_rounds < 50) {
     cr_spin = 0;
     while (atomic_load(&cr_done) < 4 && cr_spin < 1000000000) { cr_spin = cr_spin + 1; }
     sys_close(cr_v);
+    _tt_finish();
     _tt_read(&tt_victim);
     if (_tt_count("\"name\":") != 0) { cr_leaked = cr_leaked + 1; }
     _tt_read(&tt_trace);
@@ -548,6 +558,7 @@ while (cc_n < 5000) {
 atomic_store(&cc_go, 0);
 _tt_join(4);
 assert_eq(cc_n, 5000, "5000 opens and closes under 4 logging threads, and the process is still here");
+_tt_finish();
 _tt_read(&tt_trace);
 assert_eq(_tt_trace_bad(0 - 1), 0, "the last of those traces is whole");
 
