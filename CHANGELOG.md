@@ -5,6 +5,31 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.4] - 2026-12-29
+
+A patch release on cyrius 6.8.6. `dist/sakshi.cyr` is 2.7.3's but for its version line, so nothing a program does with
+sakshi changes. CI now builds the tests for riscv64 and runs them.
+
+### Changed
+
+- **The cyrius pin is 6.8.6** (was 6.8.1). `cyrius.lock` has the same 23 rows, 17 of them with new hashes.
+  `dist/sakshi.deps` is still `fnptr` and `atomic`, and the bundle's minimum toolchain is still 6.7.3.
+- **`cyrius build` leaves out the API functions a program never calls without being asked**, from cyrius 6.8.6 on. With an
+  older toolchain `CYRIUS_DCE=1` does it. Sizes on 6.8.6 are those of 6.8.1 to within 0.1 KB (README,
+  `docs/architecture/overview.md`).
+- **A cyrius release can build sakshi for riscv64 Linux** (`cyrius build --riscv64`). 2.7.3 had the code, but cyrius's
+  releases have the compiler since 6.8.2 only.
+
+### Tests
+
+- **CI has a riscv64 lane.** `scripts/check.sh riscv64`, a step beside the aarch64 one, builds every `tests/tcyr` file for
+  riscv64 and runs it under qemu-riscv64. All 12 pass, `sakshi.tcyr` with 453 rows, as on x86_64 and aarch64; fewer rows
+  turn it red.
+- It replaces a stand-in in `scripts/check.sh xcompile`, which compiled the riscv64 code with the x86_64 compiler, under
+  x86_64's name, and ran nothing.
+- qemu is not a board: its time CSR runs at about 2 GHz, a board's at 24 MHz. The hardware runs are 2.7.3's, whose library
+  code this is. None was made for this release.
+
 ## [2.7.3] - 2026-12-23
 
 A patch release on cyrius 6.8.1. sakshi builds for riscv64 Linux, and an architecture it does not know is refused by

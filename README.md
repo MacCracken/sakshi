@@ -17,12 +17,12 @@ In Advaita Vedanta, the *sakshi* is pure observer-consciousness — always prese
 - **Zero allocation on the hot path** — fixed buffers, packed integers, no heap in the error/trace fast path
 - **Cyrius-native** — first crate designed for Cyrius, not ported from Rust. No serde, no thiserror, no tracing crate abstractions
 - **Foundational** — every AGNOS Cyrius project includes sakshi. It is the first dependency.
-- **Tiny** — the witness should be invisible. Measured on x86_64 with `CYRIUS_DCE=1`
-  (cyrius 6.8.1, 2.7.3): a program that includes sakshi and logs one line carries about
-  11.2 KB of sakshi code and 8.8 KB of static data, mostly the two 4 KiB rings, which take
-  memory but no bytes in the file. Including sakshi without calling it costs 0.7 KB of
-  code and 0.3 KB of static data. The 2-3 KB the project started with remains the
-  aspiration.
+- **Tiny** — the witness should be invisible. Measured on x86_64 (cyrius 6.8.6, 2.7.4) with dead
+  code left out, which is the default since cyrius 6.8.6 and `CYRIUS_DCE=1` before it: a
+  program that includes sakshi and logs one line carries about 11.2 KB of sakshi code and
+  8.8 KB of static data, mostly the two 4 KiB rings, which take memory but no bytes in the
+  file. Including sakshi without calling it costs 0.7 KB of code and 0.3 KB of static data.
+  The 2-3 KB the project started with remains the aspiration.
 
 ## Architecture
 

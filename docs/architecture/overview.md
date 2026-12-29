@@ -77,15 +77,15 @@ Every AGNOS Cyrius project. This is the first `include` in every crate.
 
 Every consumer writes `include "lib/sakshi.cyr"`: the cyrius stdlib folds the generated `dist/sakshi.cyr` bundle in under that name, and `[deps.sakshi] modules = ["dist/sakshi.cyr"]` vendors it there. Building against an unreleased checkout is `[deps.sakshi] path = "../sakshi"` plus `cyrius distlib` in sakshi. `include "src/lib.cyr"` is for sakshi's own tests and programs; its module paths resolve only from this repo's root.
 
-The pre-2.0 slim/full split is retired. `CYRIUS_DCE=1` removes the API fns a program never calls (the setup fns and readers: `sakshi_output_buffer`, `sakshi_ring_*`, `sakshi_output_udp`, `sakshi_output_atomic_ring`, the chrome trace and its JSON writer, ...), not the targets it never selects: every program that logs or opens a span keeps the three binary writers and the 8 KiB of ring storage they name, because the dispatcher, which picks the target at run time, calls them by name. The rings take memory, not bytes in the file. The chrome writer is reached only through a pointer that `sakshi_output_chrome_trace` sets to `&_sk_chrome_write`, so a program that never opens a trace drops it.
+The pre-2.0 slim/full split is retired. The dead-code pass, which `cyrius build` runs by default since cyrius 6.8.6 and with `CYRIUS_DCE=1` before that, removes the API fns a program never calls (the setup fns and readers: `sakshi_output_buffer`, `sakshi_ring_*`, `sakshi_output_udp`, `sakshi_output_atomic_ring`, the chrome trace and its JSON writer, ...), not the targets it never selects: every program that logs or opens a span keeps the three binary writers and the 8 KiB of ring storage they name, because the dispatcher, which picks the target at run time, calls them by name. The rings take memory, not bytes in the file. The chrome writer is reached only through a pointer that `sakshi_output_chrome_trace` sets to `&_sk_chrome_write`, so a program that never opens a trace drops it.
 
-Measured on x86_64 (cyrius 6.8.1, 2.7.3, `CYRIUS_DCE=1`), against a program that does not include sakshi:
+Measured on x86_64 (cyrius 6.8.6, 2.7.4, dead code left out), against a program that does not include sakshi:
 
 | | code | static data |
 |---|---|---|
 | included, never called | 0.7 KB | 0.3 KB |
 | logging one line | 11.2 KB | 8.8 KB |
-| logging one line with a chrome trace open | 16.3 KB | 9.0 KB |
+| logging one line with a chrome trace open | 16.2 KB | 9.0 KB |
 
 These figures need cyrius 6.7.21 or later, whose DCE drops a global and an `&fn` that only dead code names. An older toolchain keeps both rings and the chrome writer (about 4 KB) in every program that includes sakshi.
 
@@ -102,9 +102,9 @@ So a new architecture stops the build at each place that needs an arm: the numbe
 and `_sk_clock_init`. `scripts/check.sh xcompile` builds the bundle for an architecture with no arm and checks the four
 messages (2.7.3).
 
-riscv64 Linux (2.7.3) needs cyrius's riscv64 compiler, which no cyrius release has yet. Its counter, the time CSR, runs
-at one constant rate, but no register says which, so sakshi measures it as it measures x86's: 24 MHz on an Orange Pi
-RV2, 42 ns a tick.
+riscv64 Linux (2.7.3) needs cyrius 6.8.2 or later, the first release with the riscv64 compiler. Its counter, the time
+CSR, runs at one constant rate, but no register says which, so sakshi measures it as it measures x86's: 24 MHz on an
+Orange Pi RV2, 42 ns a tick.
 
 ## Design Constraints
 
