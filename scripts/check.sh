@@ -14,6 +14,7 @@
 # Opt-in gates, not in the default run:
 #   bench     cyrius bench; its rows as build/bench.csv (a trend, never a gate)
 #   aarch64   every tests/tcyr file built --aarch64 and run under qemu-aarch64
+#   riscv64   every tests/tcyr file built --riscv64 and run under qemu-riscv64
 #   qemu64    every tests/tcyr file run under qemu-x86_64 -cpu qemu64: an x86
 #             host without an invariant TSC
 #   win       every tests/tcyr file built --win and run under wine
@@ -32,7 +33,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 DEFAULT_GATES="deps lint fmt doc api distlib smoke test trace fuzz xcompile security provides"
-ALL_GATES="$DEFAULT_GATES bench aarch64 qemu64 win cx"
+ALL_GATES="$DEFAULT_GATES bench aarch64 riscv64 qemu64 win cx"
 
 # The smoke's static data (bss) budget, in bytes. 2.5.10 cut sakshi's static
 # data from 69,232 B to 9,088 B by declaring four top-level buffers in bytes
@@ -50,6 +51,7 @@ SMOKE_BSS_BUDGET=16384
 # had one (226, 2.6.0's count). Lower a floor deliberately, with the reason in
 # the CHANGELOG, when a release removes rows.
 ROWS_AARCH64=453
+ROWS_RISCV64=453
 ROWS_QEMU64=436
 ROWS_WIN=383
 ROWS_CX=368
@@ -301,7 +303,7 @@ gate_xcompile() {
     xc_dir=build/xcompile
     xc_src=tests/tcyr/syscall_consts.tcyr
     mkdir -p "$xc_dir"
-    # Compile-only: CI has no AGNOS, macOS or riscv64 runner. syscall_consts.tcyr's
+    # Compile-only: CI has no AGNOS or macOS runner. syscall_consts.tcyr's
     # #assert rows are the test, and they must compile for each target.
     # --agnos is env-injected. This probe does not compile unless it defines
     # CYRIUS_TARGET_AGNOS, which proves the AGNOS #assert block, not the Linux
@@ -334,14 +336,6 @@ gate_xcompile() {
         }
     done
     echo "xcompile: an architecture with no arm is refused by name"
-    # riscv64's arms (2.7.3), compiled and never run: no cyrius release has a
-    # riscv64 compiler yet. They get x86_64's name, in the bundle and in
-    # syscall_consts.tcyr, so its #assert rows hold their numbers.
-    xc_rv='s/CYRIUS_ARCH_X86$/CYRIUS_ARCH_NONE/; s/CYRIUS_ARCH_RISCV64$/CYRIUS_ARCH_X86/'
-    sed "$xc_rv" dist/sakshi.cyr > "$xc_dir/riscv64_arms.cyr"
-    sed "$xc_rv; s|\"src/lib.cyr\"|\"$xc_dir/riscv64_arms.cyr\"|" "$xc_src" > "$xc_dir/riscv64_arms.tcyr"
-    gated "$xc_dir/riscv64.log" "$CYRIUS" build "$xc_dir/riscv64_arms.tcyr" "$xc_dir/riscv64_arms" || exit 1
-    echo "xcompile: the riscv64 arms compile, with their numbers"
 }
 
 # sec_scan FILE...: the security gate's rules 1 to 4, line by line. Names each
@@ -547,6 +541,7 @@ qemu_bin() {
 run_on() {
     case $1 in
         aarch64) timeout 300 "$QEMU_AARCH64" "$2" ;;
+        riscv64) timeout 300 "$QEMU_RISCV64" "$2" ;;
         qemu64)  timeout 300 "$QEMU_X86_64" -cpu qemu64 "$2" ;;
         win)     timeout 300 wine "$2" ;;
         cx)      timeout 300 cxvm < "$2" ;;
@@ -576,6 +571,7 @@ suite() {
         if [ "$s_t" = raw_include ]; then s_nodeps=--no-deps; fi
         case $s_target in
             aarch64) s_bin=$s_dir/$s_t;     s_flag=--aarch64 ;;
+            riscv64) s_bin=$s_dir/$s_t;     s_flag=--riscv64 ;;
             qemu64)  s_bin=$s_dir/$s_t;     s_flag= ;;
             win)     s_bin=$s_dir/$s_t.exe; s_flag=--win ;;
             cx)      s_bin=$s_dir/$s_t.cyx; s_flag=--target=cx ;;
@@ -633,6 +629,16 @@ gate_aarch64() {
     rows_floor aarch64 "$ROWS_AARCH64"
 }
 
+# qemu's time CSR runs at the host's rate, about 2 GHz; a board's runs at 24 MHz. So this lane is not a board run.
+gate_riscv64() {
+    need_cyrius
+    if [ -z "${QEMU_RISCV64:-}" ]; then
+        QEMU_RISCV64=$(qemu_bin riscv64) || { err "no qemu-riscv64-static or qemu-riscv64 on PATH (or set QEMU_RISCV64)"; exit 1; }
+    fi
+    suite riscv64
+    rows_floor riscv64 "$ROWS_RISCV64"
+}
+
 gate_qemu64() {
     need_cyrius
     if [ -z "${QEMU_X86_64:-}" ]; then
@@ -676,7 +682,7 @@ gate_cx() {
 usage() {
     echo "usage: sh scripts/check.sh [GATE...]"
     echo "  default: $DEFAULT_GATES"
-    echo "  opt-in:  bench aarch64 qemu64 win cx"
+    echo "  opt-in:  bench aarch64 riscv64 qemu64 win cx"
 }
 
 if [ "$#" -eq 0 ]; then

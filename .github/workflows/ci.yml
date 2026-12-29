@@ -151,15 +151,14 @@ jobs:
         # `cyrius fuzz` itself fails on an empty corpus.
         run: sh scripts/check.sh fuzz
 
-      - name: Compile-only targets (AGNOS, Mach-O x86_64, Mach-O arm64, the riscv64 arms)
+      - name: Compile-only targets (AGNOS, Mach-O x86_64, Mach-O arm64)
         # CI can run none of these, so syscall_consts.tcyr's #assert rows are
         # compiled for each (2.6.1): `cyrius build --agnos`, after a probe that
         # proves --agnos defines CYRIUS_TARGET_AGNOS; CYRIUS_MACHO=1; and
         # CYRIUS_MACHO_ARM=1 --aarch64, each output checked with `file`. A
-        # warning on sakshi's own sources fails it, as on the PE lane. Then the
-        # riscv64 arms, compiled by the x86_64 compiler until a cyrius release
-        # has a riscv64 one, and a build for an architecture sakshi has no arm
-        # for, which must fail and name each place that needs one (2.7.3).
+        # warning on sakshi's own sources fails it, as on the PE lane. Then a
+        # build for an architecture sakshi has no arm for, which must fail and
+        # name each place that needs one (2.7.3).
         run: sh scripts/check.sh xcompile
 
       - name: Bench (a trend, never a gate)
@@ -179,7 +178,7 @@ jobs:
             build/bench.txt
 
   build-aarch64:
-    name: Cross-build + run (aarch64)
+    name: Cross-build + run (aarch64, riscv64)
     # Cross-build + RUN gate: the smoke and every tests/tcyr file are built for
     # aarch64 and run under qemu-user — the aarch64 analog of the
     # build-windows/wine gate. This lane was compile-only until cyrius 6.1.16
@@ -196,12 +195,14 @@ jobs:
         # The cyrius.cyml pin, from that tag's installer (.github/actions/install-cyrius).
         uses: ./.github/actions/install-cyrius
 
-      - name: Verify cycc_aarch64 present
+      - name: Verify cycc_aarch64 and cycc_riscv64 present
         run: |
-          if [ ! -x "$HOME/.cyrius/bin/cycc_aarch64" ]; then
-            echo "::error::cycc_aarch64 missing from the Cyrius install"
-            exit 1
-          fi
+          for cc in cycc_aarch64 cycc_riscv64; do
+            if [ ! -x "$HOME/.cyrius/bin/$cc" ]; then
+              echo "::error::$cc missing from the Cyrius install"
+              exit 1
+            fi
+          done
 
       - name: Install qemu-user (aarch64 runner)
         # Ubuntu 26.04 (ubuntu-latest since 2026-12) made qemu-user-static a
@@ -209,12 +210,13 @@ jobs:
         # a provider ("has no installation candidate"). 24.04 still ships it. So
         # try it, fall back to qemu-user-binfmt (which pulls in qemu-user), and
         # find each binary under its -static name or its plain one, whichever
-        # the install laid out. The run steps use $QEMU_AARCH64 / $QEMU_X86_64.
+        # the install laid out. The run steps use $QEMU_AARCH64, $QEMU_RISCV64
+        # and $QEMU_X86_64.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user-static \
             || sudo apt-get install -y --no-install-recommends qemu-user-binfmt
-          for arch in aarch64 x86_64; do
+          for arch in aarch64 riscv64 x86_64; do
             bin=$(command -v "qemu-$arch-static" || command -v "qemu-$arch" || true)
             [ -n "$bin" ] || { echo "::error::no qemu-$arch-static or qemu-$arch after the install"; exit 1; }
             echo "qemu-$arch: $bin"
@@ -277,6 +279,11 @@ jobs:
         # floor on every lane (2.6.2; ROWS_* in scripts/check.sh). raw_include.tcyr
         # is built --no-deps.
         run: sh scripts/check.sh aarch64
+
+      - name: Tests under qemu-riscv64 (every tests/tcyr file)
+        # 2.7.4, the first pin whose release has cycc_riscv64. The same rules as
+        # the step above. Not a board: qemu's time CSR runs at the host's rate.
+        run: sh scripts/check.sh riscv64
 
       - name: x86_64 without an invariant TSC (qemu64) — every tests/tcyr file
         # 2.6.0, issue 2026-12-06-first-event-exits-without-invariant-tsc. The

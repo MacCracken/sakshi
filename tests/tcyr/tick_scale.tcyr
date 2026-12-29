@@ -2,9 +2,8 @@
 # product, on every target (2.7.3).
 #
 # _sk_q32 and _sk_ticks_to_ns do it in asm on x86_64 and aarch64, and with mulh64
-# and shifts everywhere else. That last arm is riscv64's, and CI has no riscv64
-# lane, but cx takes the same one: until 2.7.3 no arm matched there and both
-# answered 0, so on cx eight of these ten rows failed.
+# and shifts everywhere else. That last arm is riscv64's and cx's: until 2.7.3 no
+# arm matched there and both answered 0, so on cx eight of these ten rows failed.
 #
 # Each answer is exact, from a big-integer calculation. The scales are Q32
 # ns-per-tick, (10^9 << 32) / Hz, as _sk_clock_init computes them.

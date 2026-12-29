@@ -12,8 +12,8 @@ description: >-
 # § Scaffolding): no version is hardcoded in any workflow. The installer is
 # fetched from the pinned tag (until 2.6.1, from cyrius's main) and downloaded
 # whole before it runs. It lays out $HOME/.cyrius/{bin,lib}, including the
-# cycc_aarch64 / cycc_win / cycc_cx cross-backends and cxvm. An empty pin, or
-# a tag that does not exist, fails here.
+# cycc_aarch64 / cycc_riscv64 / cycc_win / cycc_cx cross-backends and cxvm. An
+# empty pin, or a tag that does not exist, fails here.
 
 runs:
   using: composite

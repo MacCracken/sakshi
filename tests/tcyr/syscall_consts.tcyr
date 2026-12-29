@@ -25,9 +25,8 @@
 #   cx (2.5.9): build-cx, built with cycc_cx and run on cxvm (check.sh cx).
 #   AGNOS: compile-only, `cyrius build --agnos` in the build job (check.sh
 #     xcompile), after a probe that proves --agnos selects this block.
-#   riscv64 Linux (2.7.3): no CI lane runs it yet (docs/development/roadmap.md).
-#     check.sh xcompile holds its rows: it gives the riscv64 arms and rows
-#     x86_64's name and compiles them, and runs nothing.
+#   riscv64 Linux (2.7.3), with its getpid / gettid rows: build-aarch64, built
+#     --riscv64 and run under qemu-riscv64 (check.sh riscv64) since 2.7.4.
 #   macOS has no block of its own. The build job's compile-only Mach-O builds,
 #     CYRIUS_MACHO=1 and CYRIUS_MACHO_ARM=1 --aarch64 (check.sh xcompile), take
 #     the x86_64 and the aarch64 rows. macOS defines no getpid / gettid name.
