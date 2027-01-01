@@ -1101,11 +1101,11 @@ fn _sk_buf_write_string(buf, pos, cap, s, slen): i64 {
 # ((u + 0x60) & ~(u + 0x01)) | c is clear, and w is clean when all 8 bits are
 # set. It is exact per byte, so a clean word is never sent to the byte loop.
 # This is one op fewer per word than hasless(w, 0x20) | haszero(w ^ 0x7F..7F),
-# and it is written out in the loop with its constants in locals: a helper with
-# the constants in it costs about 7 instructions more per word, `#inline` too
-# (cyrius 6.8.8, plain and optimized). The bytes after the last whole word are
-# tested as one word that overlaps it; only when that word is dirty are they
-# read one at a time.
+# and it is written out in the loop with its constants in locals: an `#inline`
+# helper with the constants in it costs 4 to 9 instructions more per word, a
+# called one 10 to 19 (cyrius 6.8.8, optimized and plain). The bytes after the
+# last whole word are tested as one word that overlaps it; only when that word
+# is dirty are they read one at a time.
 #
 # Clean runs go through _sk_buf_write_string, so a message with no control byte
 # is the one bulk copy it was before 2.7.0. An escape is written whole or not at

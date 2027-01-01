@@ -120,8 +120,11 @@ User instructions and time of one call, each row of `tests/bcyr/sakshi.bcyr` on 
 | `timestamp_reference` | 74 · 75 ns | 56 · 73 ns | 42 · 71 ns |
 
 - The three builds ran in turns, pinned to one Zen 5 core: times are the median of 11 runs, on a machine that did other
-  work too, so small differences in time say little. The instructions are exact to about one, and hold the call from the
-  bench loop.
+  work too, so small differences in time say little. The instructions hold the call from the bench loop.
+- The same run gives the same instructions to within one, but two kinds of row follow the digits they print. A span's
+  line holds its duration: `span_cycle` and `span_at_cycle` move by up to about 20. A trace record holds the process and
+  the thread id: `span_cycle_chrome` was counted with a pid of four digits, and with one of seven it is 6,473, 4,392 and
+  3,011.
 - The source is the same in all three columns. The plain column is what a program gets by moving its pin, the optimized
   one what it gets with `cyrius build --release`.
 - Where a system call or `rdtsc` is most of the work (`trace_info`, `span_cycle`, the `timestamp` rows), fewer

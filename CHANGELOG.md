@@ -32,8 +32,9 @@ third fewer instructions than with 2.7.4 on its pin, and 55 % fewer as an optimi
   | `timestamp` | 84 · 20 ns | 70 · 20 ns | 59 · 20 ns |
 
   The three builds ran in turns, pinned to one Zen 5 core: times are the median of 11 runs, on a machine that did other
-  work too. The instructions hold the call from the bench loop. A timestamp stays at 20 ns because the time goes into
-  `rdtsc`.
+  work too. The instructions hold the call from the bench loop. Each record of a chrome trace carries the process id:
+  `span_cycle_chrome` was counted with a pid of four digits, and takes about 10 % more with one of seven. A timestamp
+  stays at 20 ns because the time goes into `rdtsc`.
 - **Smaller:** a program that logs one line carries 9.3 KB of sakshi's code, and 6.0 KB in an optimized build. It was
   11.3 KB with 2.7.4 on cyrius 6.8.6. The static data stays at 8.7 KB.
 - **The cyrius pin is 6.8.8** (was 6.8.6). `cyrius.lock` has the same 23 rows, 10 of them with new hashes.
@@ -55,8 +56,9 @@ third fewer instructions than with 2.7.4 on its pin, and 55 % fewer as an optimi
 
 - **The tick-to-ns multiply without its `asm`,** as riscv64 has it: 59 → 55 instructions for a timestamp in an optimized
   build, but 70 → 79 in a plain one.
-- **The control-byte test as an `#inline` function** in place of two copies written out: about 7 instructions more per 8
-  bytes of text, in both builds. The comment beside it said that cyrius does not inline, which was true until 6.7.23.
+- **The control-byte test as an `#inline` function** in place of two copies written out: 4 to 7 instructions more per 8
+  bytes of text in an optimized build and 6 to 9 in a plain one, by how the function is written. The comment beside it
+  said that cyrius does not inline; it inlines a function of this shape since 6.7.23.
 - **`_SK_ANY_OFF` stays.** An `if` on a constant is still tested at run time, in the optimized build too.
 
 ## [2.7.4] - 2026-12-29
