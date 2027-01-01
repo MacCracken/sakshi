@@ -17,12 +17,12 @@ In Advaita Vedanta, the *sakshi* is pure observer-consciousness — always prese
 - **Zero allocation on the hot path** — fixed buffers, packed integers, no heap in the error/trace fast path
 - **Cyrius-native** — first crate designed for Cyrius, not ported from Rust. No serde, no thiserror, no tracing crate abstractions
 - **Foundational** — every AGNOS Cyrius project includes sakshi. It is the first dependency.
-- **Tiny** — the witness should be invisible. Measured on x86_64 (cyrius 6.8.6, 2.7.4) with dead
+- **Tiny** — the witness should be invisible. Measured on x86_64 (cyrius 6.8.8, 2.7.5) with dead
   code left out, which is the default since cyrius 6.8.6 and `CYRIUS_DCE=1` before it: a
-  program that includes sakshi and logs one line carries about 11.2 KB of sakshi code and
-  8.8 KB of static data, mostly the two 4 KiB rings, which take memory but no bytes in the
-  file. Including sakshi without calling it costs 0.7 KB of code and 0.3 KB of static data.
-  The 2-3 KB the project started with remains the aspiration.
+  program that includes sakshi and logs one line carries about 9.3 KB of sakshi code (6.0 KB in
+  an optimized build, below) and 8.7 KB of static data, mostly the two 4 KiB rings, which take
+  memory but no bytes in the file. Including sakshi without calling it costs 0.5 KB of code and
+  0.3 KB of static data. The 2-3 KB the project started with remains the aspiration.
 
 ## Architecture
 
@@ -62,6 +62,10 @@ own tests and programs: its module paths resolve only from this repo's root.
 A raw include of the bundle also works on its own — `include "dist/sakshi.cyr"`
 compiles with nothing included before it, because the bundle opens with a
 compile-verified requires block (`include "lib/fnptr.cyr"`, `include "lib/atomic.cyr"`).
+
+The optimized build is your program's own switch, and sakshi is optimized with it: build the
+program with `cyrius build --release`, or put `release = true` under `[build]` in its manifest
+(cyrius 6.8.8 and later; x86_64 Linux, Intel macOS and AGNOS).
 
 Then the API is the same:
 

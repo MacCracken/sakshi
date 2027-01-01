@@ -79,15 +79,56 @@ Every consumer writes `include "lib/sakshi.cyr"`: the cyrius stdlib folds the ge
 
 The pre-2.0 slim/full split is retired. The dead-code pass, which `cyrius build` runs by default since cyrius 6.8.6 and with `CYRIUS_DCE=1` before that, removes the API fns a program never calls (the setup fns and readers: `sakshi_output_buffer`, `sakshi_ring_*`, `sakshi_output_udp`, `sakshi_output_atomic_ring`, the chrome trace and its JSON writer, ...), not the targets it never selects: every program that logs or opens a span keeps the three binary writers and the 8 KiB of ring storage they name, because the dispatcher, which picks the target at run time, calls them by name. The rings take memory, not bytes in the file. The chrome writer is reached only through a pointer that `sakshi_output_chrome_trace` sets to `&_sk_chrome_write`, so a program that never opens a trace drops it.
 
-Measured on x86_64 (cyrius 6.8.6, 2.7.4, dead code left out), against a program that does not include sakshi:
+Measured on x86_64 (cyrius 6.8.8, 2.7.5, dead code left out) with `size`, against a program that does not include sakshi. The optimized build is `cyrius build --release`, the program's own switch:
 
-| | code | static data |
-|---|---|---|
-| included, never called | 0.7 KB | 0.3 KB |
-| logging one line | 11.2 KB | 8.8 KB |
-| logging one line with a chrome trace open | 16.2 KB | 9.0 KB |
+| | code | code, optimized | static data |
+|---|---|---|---|
+| included, never called | 0.5 KB | 0.5 KB | 0.3 KB |
+| logging one line | 9.3 KB | 6.0 KB | 8.7 KB |
+| logging one line with a chrome trace open | 13.9 KB | 9.6 KB | 8.7 KB |
+
+2.7.4 on cyrius 6.8.6, measured the same way: 0.7, 11.3 and 16.5 KB of code.
 
 These figures need cyrius 6.7.21 or later, whose DCE drops a global and an `&fn` that only dead code names. An older toolchain keeps both rings and the chrome writer (about 4 KB) in every program that includes sakshi.
+
+## Speed
+
+User instructions and time of one call, each row of `tests/bcyr/sakshi.bcyr` on x86_64 Linux (2.7.5):
+
+| | 2.7.4, cyrius 6.8.6 | 2.7.5, cyrius 6.8.8 | 2.7.5, optimized |
+|---|---|---|---|
+| `err_new` | 68 · 3 ns | 47 · 2 ns | 35 · 2 ns |
+| `err_with_ctx` | 81 · 3 ns | 54 · 3 ns | 39 · 3 ns |
+| `err_unpack` | 126 · 6 ns | 92 · 6 ns | 56 · 6 ns |
+| `timestamp` | 84 · 20 ns | 70 · 20 ns | 59 · 20 ns |
+| `clock_now_ticks` | 45 · 9 ns | 39 · 9 ns | 33 · 9 ns |
+| `trace_info` | 1,849 · 167 ns | 1,227 · 121 ns | 825 · 109 ns |
+| `trace_filtered` | 54 · 3 ns | 39 · 3 ns | 29 · 3 ns |
+| `span_cycle` | 4,018 · 339 ns | 2,686 · 257 ns | 1,772 · 221 ns |
+| `span_at_filtered` | 142 · 6 ns | 101 · 5 ns | 62 · 5 ns |
+| `span_at_cycle` | 4,093 · 358 ns | 2,749 · 260 ns | 1,802 · 223 ns |
+| `hook_emit` | 239 · 16 ns | 180 · 12 ns | 151 · 10 ns |
+| `log_kv_hook` | 241 · 14 ns | 190 · 11 ns | 137 · 10 ns |
+| `log_kv_hook_wide` | 241 · 14 ns | 190 · 11 ns | 137 · 10 ns |
+| `ring_write` | 511 · 26 ns | 312 · 13 ns | 198 · 9 ns |
+| `aring_write` | 494 · 30 ns | 305 · 22 ns | 211 · 20 ns |
+| `log_kv_ring` | 1,087 · 55 ns | 692 · 31 ns | 464 · 23 ns |
+| `log_kv_ring_wide` | 1,415 · 72 ns | 859 · 39 ns | 534 · 25 ns |
+| `span_cycle_ring` | 1,288 · 74 ns | 829 · 41 ns | 605 · 29 ns |
+| `span_cycle_chrome` | 5,886 · 588 ns | 3,972 · 442 ns | 2,739 · 401 ns |
+| `fmt_line` | 1,488 · 78 ns | 962 · 38 ns | 631 · 27 ns |
+| `timestamp_reference` | 74 · 75 ns | 56 · 73 ns | 42 · 71 ns |
+
+- The three builds ran in turns, pinned to one Zen 5 core: times are the median of 11 runs, on a machine that did other
+  work too, so small differences in time say little. The instructions are exact to about one, and hold the call from the
+  bench loop.
+- The source is the same in all three columns. The plain column is what a program gets by moving its pin, the optimized
+  one what it gets with `cyrius build --release`.
+- Where a system call or `rdtsc` is most of the work (`trace_info`, `span_cycle`, the `timestamp` rows), fewer
+  instructions save less time.
+- Five functions hold `asm` on x86_64: the one that reads the counter, the two that ask CPUID and the two that turn ticks
+  into ns. An optimized build leaves such a function as it is. Without `asm` a timestamp costs 9 instructions more in a
+  plain build and 4 fewer in an optimized one, so the multiply keeps it.
 
 ## Architectures
 

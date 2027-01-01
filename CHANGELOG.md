@@ -5,6 +5,60 @@ All notable changes to Sakshi will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.5] - 2027-01-01
+
+A patch release on cyrius 6.8.8, whose compiler can make an optimized build. `dist/sakshi.cyr` is 2.7.4's but for its
+version line and two comments, so nothing a program does with sakshi changes. It runs faster: the bench program takes a
+third fewer instructions than with 2.7.4 on its pin, and 55 % fewer as an optimized build.
+
+### Changed
+
+- **A program can have sakshi optimized** (x86_64 Linux, Intel macOS, AGNOS; cyrius 6.8.8). The switch is the program's
+  own: `cyrius build --release`, or `release = true` under `[build]` in its manifest. Nothing in sakshi has to be set,
+  and every line, record and event is the same.
+- **What it gives.** User instructions and time of one call, for nine rows of `tests/bcyr/sakshi.bcyr`. All 21 are in
+  `docs/architecture/overview.md`.
+
+  | | 2.7.4, cyrius 6.8.6 | 2.7.5 | 2.7.5, optimized |
+  |---|---|---|---|
+  | `ring_write`, one event into the ring | 511 · 26 ns | 312 · 13 ns | 198 · 9 ns |
+  | `log_kv_ring_wide`, a message with a pair into the ring | 1,415 · 72 ns | 859 · 39 ns | 534 · 25 ns |
+  | `span_cycle_ring`, a span into the ring | 1,288 · 74 ns | 829 · 41 ns | 605 · 29 ns |
+  | `fmt_line`, one text line, not written | 1,488 · 78 ns | 962 · 38 ns | 631 · 27 ns |
+  | `trace_info`, the same, written to `/dev/null` | 1,849 · 167 ns | 1,227 · 121 ns | 825 · 109 ns |
+  | `span_cycle_chrome`, a span with a chrome trace open | 5,886 · 588 ns | 3,972 · 442 ns | 2,739 · 401 ns |
+  | `hook_emit`, one event to a hook | 239 · 16 ns | 180 · 12 ns | 151 · 10 ns |
+  | `span_at_filtered`, a span below the level | 142 · 6 ns | 101 · 5 ns | 62 · 5 ns |
+  | `timestamp` | 84 · 20 ns | 70 · 20 ns | 59 · 20 ns |
+
+  The three builds ran in turns, pinned to one Zen 5 core: times are the median of 11 runs, on a machine that did other
+  work too. The instructions hold the call from the bench loop. A timestamp stays at 20 ns because the time goes into
+  `rdtsc`.
+- **Smaller:** a program that logs one line carries 9.3 KB of sakshi's code, and 6.0 KB in an optimized build. It was
+  11.3 KB with 2.7.4 on cyrius 6.8.6. The static data stays at 8.7 KB.
+- **The cyrius pin is 6.8.8** (was 6.8.6). `cyrius.lock` has the same 23 rows, 10 of them with new hashes.
+  `dist/sakshi.deps` is still `fnptr` and `atomic`, and the bundle's minimum toolchain is still 6.7.3.
+
+### Tests
+
+- **CI runs the tests and the fuzz harnesses in the optimized build too.** `scripts/check.sh optimized`, in the default
+  run and a step of the build job. It is red when the switch changes nothing, as with cyrius 6.8.6, and so cannot pass by
+  testing the plain build twice.
+- Every test file passes plain on x86_64 and, under emulators, on aarch64, riscv64, Windows, cx and an x86 CPU with no
+  invariant TSC. Optimized they pass on x86_64, with an invariant TSC and without.
+- 1,000,000 random inputs through the line, number and JSON writers, both rings, the decoder, the tick-to-ns multiply and
+  the error packing give the same bytes in 2.7.4, 2.7.5 and 2.7.5 optimized, on aarch64 and on riscv64.
+- The optimized code for Intel macOS and AGNOS was compiled and not run. No hardware run was made for this release; the
+  library code is 2.7.3's.
+
+### Considered and not taken
+
+- **The tick-to-ns multiply without its `asm`,** as riscv64 has it: 59 → 55 instructions for a timestamp in an optimized
+  build, but 70 → 79 in a plain one.
+- **The control-byte test as an `#inline` function** in place of two copies written out: about 7 instructions more per 8
+  bytes of text, in both builds. The comment beside it said that cyrius does not inline, which was true until 6.7.23.
+- **`_SK_ANY_OFF` stays.** An `if` on a constant is still tested at run time, in the optimized build too.
+
 ## [2.7.4] - 2026-12-29
 
 A patch release on cyrius 6.8.6. `dist/sakshi.cyr` is 2.7.3's but for its version line, so nothing a program does with

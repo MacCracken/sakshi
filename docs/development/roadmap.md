@@ -1,14 +1,15 @@
 # Sakshi Development Roadmap
 
-> **Current: v2.7.4** (pin: cyrius 6.8.6; the bundle needs cyrius ≥ 6.7.3, for `const` and,
+> **Current: v2.7.5** (pin: cyrius 6.8.8; the bundle needs cyrius ≥ 6.7.3, for `const` and,
 > since 2.7.0, `bool`, and ≥ 6.7.21 for the sizes the README gives). One portable source
 > builds for Linux x86_64, aarch64 and riscv64, Windows PE, macOS (x86_64 and arm64), AGNOS
-> and the cx bytecode target. CI runs every test file natively, under qemu-aarch64 and
-> qemu-riscv64, under wine (PE) and on cxvm, compiles them for AGNOS and both Mach-O targets,
-> and runs the clock fallback under `qemu-x86_64 -cpu qemu64` (an x86 CPU with no invariant
-> TSC). 2.7.3's test files passed on hardware: an Orange Pi RV2, a Raspberry Pi 4, Windows, and
-> an Apple silicon and an Intel Mac; 2.7.4 has the same library code. The public API has been
-> stable since 2.2.0.
+> and the cx bytecode target. CI runs every test file natively, in a plain and in an optimized
+> build, under qemu-aarch64 and qemu-riscv64, under wine (PE) and on cxvm, compiles them for
+> AGNOS and both Mach-O targets, and runs the clock fallback under `qemu-x86_64 -cpu qemu64` (an
+> x86 CPU with no invariant TSC). 2.7.3's test files passed on hardware: an Orange Pi RV2, a
+> Raspberry Pi 4, Windows, and an Apple silicon and an Intel Mac; 2.7.4 and 2.7.5 have the same
+> library code. The optimized build (cyrius 6.8.8) has not run on an Intel Mac or on AGNOS. The
+> public API has been stable since 2.2.0.
 >
 > Shipped history lives in [`CHANGELOG.md`](../../CHANGELOG.md), audit findings in
 > [`docs/audit/`](../audit/). This file tracks only what's ahead.
@@ -159,7 +160,7 @@ Of the eight filings 2.6.1 made, seven shipped in cyrius 6.7.20 to 6.7.22 (2.7.2
 
 - **Constant `if` arms are not folded.** `2026-10-08-constant-if-arms-not-folded.md` (DEAD-10,
   placed on cyrius's DCE compaction arc). sakshi uses `#ifdef _SK_ANY_OFF` around the level-off
-  mask since 2.6.1.
+  mask since 2.6.1. 6.8.8 still tests such an `if` at run time, in an optimized build too.
 
 ## 3.0 — breaking changes
 
