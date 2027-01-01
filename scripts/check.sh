@@ -8,7 +8,7 @@
 #   sh scripts/check.sh            the build job's gates in CI's order, then the
 #                                  Security Scan's and the Documentation job's:
 #                                  deps lint fmt doc api distlib smoke test trace
-#                                  fuzz xcompile security provides
+#                                  fuzz optimized xcompile security provides
 #   sh scripts/check.sh GATE...    only the named gates, in the order given
 #
 # Opt-in gates, not in the default run:
@@ -32,7 +32,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
-DEFAULT_GATES="deps lint fmt doc api distlib smoke test trace fuzz xcompile security provides"
+DEFAULT_GATES="deps lint fmt doc api distlib smoke test trace fuzz optimized xcompile security provides"
 ALL_GATES="$DEFAULT_GATES bench aarch64 riscv64 qemu64 win cx"
 
 # The smoke's static data (bss) budget, in bytes. 2.5.10 cut sakshi's static
@@ -295,6 +295,33 @@ gate_fuzz() {
     # not depend on the clock.
     "$CYRIUS" fuzz
     "$CYRIUS" fuzz --poison
+}
+
+# The tests and the fuzz harnesses again in cyrius's optimized build (2.7.5):
+# CYRIUS_RELEASE=1, what `cyrius build --release` sets for a program that ships.
+# The compiler then writes nearly every fn of sakshi a second time, with its
+# values in registers, so the plain runs above say nothing about that code.
+gate_optimized() {
+    need_cyrius
+    if [ "$(uname -m)" != x86_64 ]; then
+        echo "optimized: cyrius optimizes for x86_64 only, so this host has no such build to run"
+        return 0
+    fi
+    # A toolchain that does not read the switch (before 6.8.8) would run the plain
+    # build twice and pass: the smoke must come out as other bytes.
+    mkdir -p build
+    CYRIUS_RELEASE=0 "$CYRIUS" build programs/smoke.cyr build/smoke-plain
+    CYRIUS_RELEASE=1 "$CYRIUS" build programs/smoke.cyr build/smoke-optimized
+    if cmp -s build/smoke-plain build/smoke-optimized; then
+        err "CYRIUS_RELEASE=1 builds the same smoke as CYRIUS_RELEASE=0: nothing was optimized (the switch needs cyrius 6.8.8)"
+        exit 1
+    fi
+    (
+        export CYRIUS_RELEASE=1
+        gate_test
+        gate_fuzz
+    )
+    echo "optimized: the tests and the fuzz harnesses pass with CYRIUS_RELEASE=1"
 }
 
 gate_xcompile() {

@@ -151,6 +151,14 @@ jobs:
         # `cyrius fuzz` itself fails on an empty corpus.
         run: sh scripts/check.sh fuzz
 
+      - name: Tests and fuzz in the optimized build (CYRIUS_RELEASE=1)
+        # 2.7.5. What a program built with `cyrius build --release` gets of
+        # sakshi: nearly every fn written a second time by the compiler (x86_64).
+        # The gate first checks that the switch changes the smoke's bytes, so a
+        # toolchain that ignores it fails here instead of testing the plain
+        # build twice.
+        run: sh scripts/check.sh optimized
+
       - name: Compile-only targets (AGNOS, Mach-O x86_64, Mach-O arm64)
         # CI can run none of these, so syscall_consts.tcyr's #assert rows are
         # compiled for each (2.6.1): `cyrius build --agnos`, after a probe that
